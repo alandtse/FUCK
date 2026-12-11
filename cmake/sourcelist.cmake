@@ -1,24 +1,45 @@
 set(sources ${sources}
+	src/Camera/CameraEffects.cpp
+	src/Camera/Core.cpp
+	src/Camera/Effects.cpp
+	src/Camera/Manager.cpp
+	src/Camera/Physics.cpp
+	src/Camera/Presets.cpp
 	src/FUCK-Host.cpp
 	src/FUCK-Man.cpp
 	src/FUCK-Settings.cpp
+	src/FUCK-Sidebar.cpp
 	src/FUCK-Styles.cpp
+	src/FUCK-Windows.cpp
+	src/FUCK-Workspace.cpp
 	src/ImGui/Audio.cpp
 	src/ImGui/Backend/imgui_impl_skyrim.cpp
+	src/ImGui/GameFonts.cpp
 	src/ImGui/Graphics.cpp
 	src/ImGui/IconsFonts.cpp
 	src/ImGui/Overlays.cpp
 	src/ImGui/Renderer.cpp
 	src/ImGui/Styles.cpp
 	src/ImGui/Util.cpp
-	src/ImGui/Widgets.cpp
+	src/ImGui/Widgets/Buttons.cpp
+	src/ImGui/Widgets/Colours.cpp
+	src/ImGui/Widgets/Common.cpp
+	src/ImGui/Widgets/Corners.cpp
+	src/ImGui/Widgets/Fields.cpp
+	src/ImGui/Widgets/Sliders.cpp
+	src/ImGui/Widgets/StickyList.cpp
+	src/ImGui/Widgets/Trees.cpp
 	src/PCH.cpp
-	src/System/Compat.cpp
 	src/System/Console.cpp
+	src/System/Favourites.cpp
+	src/System/Freeze.cpp
 	src/System/Hooks.cpp
 	src/System/Hotkeys.cpp
 	src/System/Input.cpp
+	src/System/ItemPreview.cpp
 	src/System/Journal.cpp
+	src/System/ModelRender.cpp
+	src/System/Obstructions.cpp
 	src/System/Papyrus.cpp
 	src/System/Settings.cpp
 	src/System/Translation.cpp

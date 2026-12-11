@@ -1,8 +1,7 @@
 {
   "name": "fuck",
-  "version-string": "1.2.0",
-  "license": "MIT",
   "dependencies": [
+    "boost-regex",
     "clib-util",
     "directxtex",
     "directxtk",
@@ -17,7 +16,6 @@
     "rapidfuzz",
     "rsm-binary-io",
     "spdlog",
-    "srell",
     "unordered-dense",
     "xbyak"
   ],

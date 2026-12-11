@@ -123,7 +123,6 @@ void ThemeEditorWindow::Draw()
 	if (FUCK::CollapsingHeader("$FUCK_Styles_Cat_ColoursWidgets"_T)) {
 		ColorPick("$FUCK_Styles_FrameBG"_T,        style->user.frameBG_Widget);
 		ColorPick("$FUCK_Styles_FrameBGActive"_T,  style->user.frameBG_WidgetActive);
-		ColorPick("$FUCK_Styles_ButtonColor"_T,    style->user.button);
 		ColorPick("$FUCK_Styles_SeparatorColor"_T, style->user.separator);
 		FUCK::Separator();
 		ColorPick("$FUCK_Styles_TextBoxBG"_T,      style->user.comboBoxTextBox);
@@ -185,6 +184,9 @@ void ThemeEditorWindow::Draw()
 		if (FUCK::DragFloat2("$FUCK_Styles_LabelAlign"_T, &style->user.labelAlign.x, 0.01f, 0.0f, 1.0f, "%.2f"))
 			style->RefreshStyle();
 
+		// Read live by the buttons and tabs, so needs no refresh
+		FUCK::DragFloat2("$FUCK_Styles_ButtonTextOffset"_T, &style->user.buttonTextOffset.x, 0.1f, -10.0f, 10.0f, "%.1f");
+
 		FUCK::Header("$FUCK_Styles_Borders"_T);
 		if (FUCK::SliderFloat("$FUCK_Styles_WindowBorderSize"_T,    &style->user.borderSize, 0.0f, 5.0f))
 			style->RefreshStyle();
@@ -196,6 +198,11 @@ void ThemeEditorWindow::Draw()
 			style->RefreshStyle();
 
 		FUCK::Header("$FUCK_Styles_Rounding"_T);
+
+		if (FUCK::Checkbox("$FUCK_Styles_InvertCorners"_T, &style->user.invertCorners, true, true))
+			style->RefreshStyle();
+		FUCK::SetTooltip("$FUCK_Styles_InvertCornersTT"_T);
+
 		auto DragRound = [&](const char* label, float* v) {
 			if (FUCK::SliderFloat(label, v, 0.0f, 20.0f, "%.0f"))
 				style->RefreshStyle();
@@ -206,28 +213,5 @@ void ThemeEditorWindow::Draw()
 		DragRound("$FUCK_Styles_PopupRounding"_T,     &style->user.popupRounding);
 		DragRound("$FUCK_Styles_ScrollbarRounding"_T, &style->user.scrollbarRounding);
 		DragRound("$FUCK_Styles_GrabRounding"_T,      &style->user.grabRounding);
-	}
-
-	if (FUCK::CollapsingHeader("$FUCK_Styles_Cat_Audio"_T)) {
-		bool changed = false;
-
-		std::uint8_t type = static_cast<std::uint8_t>(RE::FormType::SoundRecord);
-
-		auto PlayPreview = [&](const char* label, std::string& soundVar) {
-			if (FUCK::ComboForm(label, &soundVar, type)) {
-				RE::PlaySound(soundVar.c_str());
-				changed = true;
-			}
-		};
-
-		PlayPreview("$FUCK_Styles_SoundOk"_T,       style->user.soundOk);
-		PlayPreview("$FUCK_Styles_SoundCancel"_T,   style->user.soundCancel);
-		PlayPreview("$FUCK_Styles_SoundFocus"_T,    style->user.soundFocus);
-		PlayPreview("$FUCK_Styles_SoundPrevNext"_T, style->user.soundPrevNext);
-		PlayPreview("$FUCK_Styles_SoundTab"_T,      style->user.soundTab);
-
-		if (changed) {
-			style->RefreshStyle();
-		}
 	}
 }

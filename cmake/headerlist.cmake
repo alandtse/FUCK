@@ -1,29 +1,53 @@
 set(headers ${headers}
+	src/API/FUCK_API.h
+	src/API/FUCK_Camera.h
+	src/API/FUCK_ColorPalette.h
+	src/API/FUCK_ModelRender.h
+	src/API/IconsFontAwesome6.h
+	src/API/IconsGameIcons.h
+	src/Camera/API/CinemacamAPI.h
+	src/Camera/API/SmoothCamAPI.h
+	src/Camera/API/TrueDirectionalMovementAPI.h
+	src/Camera/CameraEffects.h
+	src/Camera/Core.h
+	src/Camera/Effects.h
+	src/Camera/Manager.h
+	src/Camera/Maths.h
+	src/Camera/Physics.h
+	src/Camera/Presets.h
+	src/FUCK-Ass.h
 	src/FUCK-Host.h
 	src/FUCK-Man.h
 	src/FUCK-Settings.h
+	src/FUCK-Sidebar.h
 	src/FUCK-Styles.h
-	src/FUCK_API.h
+	src/FUCK-Windows.h
 	src/ImGui/Audio.h
 	src/ImGui/Backend/imgui_default.h
 	src/ImGui/Backend/imgui_impl_skyrim.h
-	src/ImGui/FormComboBox.h
+	src/ImGui/GameFonts.h
 	src/ImGui/Graphics.h
-	src/ImGui/IconsFontAwesome6.h
 	src/ImGui/IconsFonts.h
 	src/ImGui/Overlays.h
 	src/ImGui/Renderer.h
 	src/ImGui/Styles.h
 	src/ImGui/Util.h
 	src/ImGui/Widgets.h
+	src/ImGui/Widgets/FormComboBox.h
+	src/ImGui/Widgets/StickyList.h
+	src/ImGui/Widgets/WidgetsInternal.h
 	src/PCH.h
-	src/System/Compat.h
 	src/System/Console.h
+	src/System/Favourites.h
+	src/System/Freeze.h
 	src/System/Hooks.h
 	src/System/Hotkeys.h
 	src/System/Input.h
 	src/System/InputMap.h
+	src/System/ItemPreview.h
 	src/System/Journal.h
+	src/System/ModelRender.h
+	src/System/Obstructions.h
 	src/System/Papyrus.h
 	src/System/Settings.h
 	src/System/Translation.h

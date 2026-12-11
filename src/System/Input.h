@@ -73,9 +73,12 @@ namespace Input
 		void             AbortBinding() { _rebindCtx.Reset(); }
 		FUCK::BindResult GetInputBind(const RE::InputEvent* const* a_event, std::uint32_t* outKey, std::int32_t* outMod1, std::int32_t* outMod2);
 
-		bool UpdateManagedHotkey(const RE::InputEvent* const* a_event, FUCK::ManagedHotkey& h);
-		bool ProcessManagedHotkey(const RE::InputEvent* const* a_event, FUCK::ManagedHotkey& h);
-		bool IsManagedHotkeyDown(FUCK::ManagedHotkey& h);
+		bool        UpdateManagedHotkey(const RE::InputEvent* const* a_event, FUCK::ManagedHotkey& h);
+		bool        ProcessManagedHotkey(const RE::InputEvent* const* a_event, FUCK::ManagedHotkey& h);
+		static bool IsTyping();
+		// The console open and in charge of the input, rather than under a FUCK menu opened over it
+		static bool ConsoleHasInput();
+		bool        IsManagedHotkeyDown(FUCK::ManagedHotkey& h);
 
 		bool        IsInputDown(std::uint32_t a_unifiedKey) const;
 		float       GetAnalogInput(std::uint32_t a_unifiedKey) const;
@@ -83,11 +86,26 @@ namespace Input
 		static bool IsUnifiedModifier(std::uint32_t a_unifiedKey);
 		bool        IsCursorMovedByJoystick() const { return _cursorMovedByJoystick; }
 
+		// The game cursor's size against ImGui's own arrow, for ImGuiStyle::MouseCursorScale
+		float GetCursorScale() const { return _cursorScale; }
+
+		// The wheel turned in the input being processed, as it has no held state
+		bool IsWheelInBatch() const { return _wheelInBatch; }
+
+		// The mouse's own movement since last taken, in cursor pixels. Unlike the cursor it doesn't stop at the screen's edge
+		ImVec2 TakeRawMouseDelta();
+
 		const char* GetKeyName(std::uint32_t a_key) const;
+
+		// Gamepad navigation off while any plugin asks, e.g. while its window drives the pad itself, so the shoulders and face buttons
+		// can't move focus to another window. Buttons still reach ImGui as keys
+		void SetGamepadNavBlockedBy(const char* a_plugin, bool a_blocked);
 
 	private:
 		void UpdateInputDevice(RE::INPUT_DEVICE a_device);
 		void CacheInputState(const RE::InputEvent* const* a_events);
+		bool UpdateCursorScale(RE::GFxMovieView* a_movie);  // false while the cursor isn't there to measure
+		void AddRawMouseMove(const RE::MouseMoveEvent* a_event);
 
 		bool CheckModifiersStrict(const std::uint32_t* mods, size_t count, std::int32_t req1, std::int32_t req2, std::uint32_t primaryKey) const;
 
@@ -99,9 +117,23 @@ namespace Input
 		std::optional<bool> _cursorInit{ std::nullopt };
 		bool                _cursorMovedByJoystick{ false };
 		bool                _expectingSyntheticMouseMove{ false };
+		float               _cursorScale{ 1.0f };
+
+		// The cursor movie last read and what it was set to, so it's only touched when something changed, as reading it every input frame
+		// walks its display list while another mod may be rebuilding it
+		const RE::GFxMovieView* _cursorMovie{ nullptr };
+		std::int32_t            _cursorViewW{ 0 };
+		std::int32_t            _cursorViewH{ 0 };
+		std::optional<bool>     _cursorHidden;
+
+		std::mutex            _navBlockLock;
+		std::set<std::string> _navBlockers;
+		bool                  _wasNavBlocked{ false };
 
 		mutable std::shared_mutex _dataLock;
 		Map<std::uint32_t, float> _keyStateCache;
+		bool                      _wheelInBatch{ false };
+		ImVec2                    _rawMouseDelta{ 0.0f, 0.0f };
 
 		std::vector<Context> _contexts;
 	};

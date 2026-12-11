@@ -1,10 +1,17 @@
+#include "FUCK-Host.h"
 #include "FUCK-Man.h"
 
+#include "Camera/Manager.h"
+#include "Camera/Physics.h"
+
+#include "Graphics.h"
 #include "IconsFonts.h"
 #include "Renderer.h"
 #include "Styles.h"
 
-#include "System\Input.h"
+#include "System/Freeze.h"
+#include "System/Input.h"
+#include "System/ModelRender.h"
 
 #include <d3d11.h>
 
@@ -83,10 +90,23 @@ namespace ImGui::Renderer
 	// HELPER
 	// ==================================================
 
+	static void UpdateTextInputState()
+	{
+		static bool lastWantTextInput = false;
+
+		const bool wantTextInput = GetIO().WantTextInput;
+		if (lastWantTextInput != wantTextInput) {
+			if (const auto controlMap = RE::ControlMap::GetSingleton()) {
+				controlMap->AllowTextInput(wantTextInput);
+				lastWantTextInput = wantTextInput;
+			}
+		}
+	}
+
 	// Draws kPassInputToGame windows to the always-on VR HUD panel; a no-op
 	// off VR (flat draws them as part of the normal Draw() pass instead).
 	void DrawHud();
-
+	
 	void Draw()
 	{
 		if (!initialized.load()) {
@@ -95,6 +115,14 @@ namespace ImGui::Renderer
 
 		Styles::GetSingleton()->OnStyleRefresh();
 		IconFont::Manager::GetSingleton()->ProcessPendingReload();
+
+		// Before the UI is drawn onto the frame, so captures leave it out
+		if (const auto renderer = RE::BSGraphics::Renderer::GetSingleton()) {
+			const auto device  = reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder);
+			const auto context = reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context);
+			Capture::OnFrame(device, context);
+			::ModelRender::OnFrame(device, context);
+		}
 
 		const auto manager = FUCKMan::GetSingleton();
 
@@ -126,6 +154,29 @@ namespace ImGui::Renderer
 			// disable windowing
 			GImGui->NavWindowingTarget = nullptr;
 
+			// The d-pad moves within the focused window and there's no windowing to pick another, so once that window's gone (closed, or
+			// nav cleared) the pad's focus goes to the top window still drawn
+			if ((GetIO().ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) && MANAGER(Input)->IsInputGamepad()) {
+				ImGuiContext& g = *GImGui;
+				if (!g.NavWindow || !g.NavWindow->WasActive) {
+					for (int i = g.WindowsFocusOrder.Size - 1; i >= 0; --i) {
+						ImGuiWindow* window = g.WindowsFocusOrder[i];
+						if (window->WasActive && !window->Hidden &&
+							!(window->Flags & (ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_Popup | ImGuiWindowFlags_NoNavFocus))) {
+							FocusWindow(window);
+							break;
+						}
+					}
+				}
+			}
+
+			MANAGER(Camera)->OnFrame();
+			MANAGER(Freeze)->OnFrame();
+			Physics::OnFrame();
+
+			// Sync text input state with the game
+			UpdateTextInputState();
+
 			// Flat screen has no panel split — draw everything together
 			// (kPassInputToGame windows included), same as always.
 			if (!g_vrHelper.IsConnected() ? manager->ShouldRender() : manager->ShouldRenderExclusive()) {
@@ -134,12 +185,14 @@ namespace ImGui::Renderer
 		}
 		EndFrame();
 		Render();
+		manager->DrawClosingWindows(GetDrawData());
 		// One output call: helper connected (VR) → render only to its flat panel
 		// (the helper composites it in-scene); helper absent → the normal draw.
 		// Never both, so we don't paint a second, sheared copy onto VR's curved HUD.
 		g_vrHelper.RenderFrame();
 
 		DrawHud();
+		FUCK::Host::ReleaseLetGoImages();
 	}
 
 	void DrawHud()
@@ -213,12 +266,97 @@ namespace ImGui::Renderer
 		static inline WNDPROC func;
 	};
 
+	// Every other menu's PostDisplay, hooked per menu class as each first opens. With neither the HUD nor the cursor menu
+	// drawing (a controller in RaceMenu, say), the UI is drawn right after the last menu that drew the frame before, into the
+	// same target the menus use, so Community Shaders converts it along with them in HDR
+	namespace MenuHooks
+	{
+		struct Hooked
+		{
+			std::uintptr_t* vtable;
+			std::uintptr_t  original;
+		};
+
+		static std::array<Hooked, 128>  s_hooked;
+		static std::atomic<std::size_t> s_hookedCount{ 0 };
+		static RE::IMenu*               s_lastCaller = nullptr;
+		static RE::IMenu*               s_drawAfter  = nullptr;
+
+		void Thunk(RE::IMenu* a_menu)
+		{
+			// Not while 'tm' hides the menus, which the HUD or Present draw through instead
+			const auto ui    = RE::UI::GetSingleton();
+			const bool shown = ui && ui->IsShowingMenus();
+
+			// The console stays above the UI, so its typing keeps working: drawn just beneath it if nothing lower drew
+			const auto        vtable    = *reinterpret_cast<std::uintptr_t**>(a_menu);
+			static const auto console   = REL::Relocation<std::uintptr_t>{ RE::Console::VTABLE[0] }.address();
+			const bool        isConsole = reinterpret_cast<std::uintptr_t>(vtable) == console;
+			if (isConsole && shown && !s_renderedThisFrame.exchange(true)) {
+				Draw();
+			}
+
+			const auto count = s_hookedCount.load(std::memory_order_acquire);
+			for (std::size_t i = 0; i < count; ++i) {
+				if (s_hooked[i].vtable == vtable) {
+					reinterpret_cast<void (*)(RE::IMenu*)>(s_hooked[i].original)(a_menu);
+					break;
+				}
+			}
+
+			if (isConsole) {
+				return;
+			}
+			s_lastCaller = a_menu;
+			if (a_menu == s_drawAfter && shown && !s_renderedThisFrame.exchange(true)) {
+				Draw();
+			}
+		}
+
+		// Hooks PostDisplay once for each open menu's class. A plugin that hooks the same class after us still calls on into Thunk, but
+		// hooking it again would cut that plugin out, as Thunk calls the original it saved first. Skyrim Load Progress hooks MistMenu
+		// like this to hide the load screen, after we've already hooked the mist shown at startup
+		void Scan()
+		{
+			const auto ui = RE::UI::GetSingleton();
+			if (!ui) {
+				return;
+			}
+			const auto hud    = REL::Relocation<std::uintptr_t>{ RE::HUDMenu::VTABLE[0] }.address();
+			const auto cursor = REL::Relocation<std::uintptr_t>{ RE::CursorMenu::VTABLE[0] }.address();
+			for (auto& menu : ui->menuStack) {
+				if (!menu) {
+					continue;
+				}
+				const auto vtable  = *reinterpret_cast<std::uintptr_t**>(menu.get());
+				const auto address = reinterpret_cast<std::uintptr_t>(vtable);
+				const auto count = s_hookedCount.load(std::memory_order_relaxed);
+				if (address == hud || address == cursor || vtable[6] == reinterpret_cast<std::uintptr_t>(&Thunk) ||
+					std::any_of(s_hooked.begin(), s_hooked.begin() + count, [&](const Hooked& a_hooked) { return a_hooked.vtable == vtable; })) {
+					continue;
+				}
+				if (count >= s_hooked.size()) {
+					return;
+				}
+				s_hooked[count] = { vtable, vtable[6] };
+				s_hookedCount.store(count + 1, std::memory_order_release);
+
+				DWORD oldProtect;
+				VirtualProtect(&vtable[6], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect);
+				vtable[6] = reinterpret_cast<std::uintptr_t>(&Thunk);
+				VirtualProtect(&vtable[6], sizeof(std::uintptr_t), oldProtect, &oldProtect);
+			}
+		}
+	}
+
 	using  Present_t                 = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
 	static Present_t OriginalPresent = nullptr;
 
 	HRESULT WINAPI Present_Hook(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags)
 	{
-		// Fallback rendering pass for unhandled frames. (e.g. when 'tm' used to hide menus)
+		MenuHooks::Scan();
+
+		// Fallback rendering pass for frames no menu drew. (e.g. when 'tm' used to hide menus)
 		if (!s_renderedThisFrame.exchange(false)) {
 			const auto renderer = RE::BSGraphics::Renderer::GetSingleton();
 			auto       device   = reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder);
@@ -239,6 +377,11 @@ namespace ImGui::Renderer
 				ID3D11DepthStencilView* pOldDSV = nullptr;
 				context->OMGetRenderTargets(1, &pOldRTV, &pOldDSV);
 
+				// What's still bound at Present is left over from the frame, some of it maybe already freed, and ImGui binds back what it
+				// found once it's drawn. A wrapped device (ENB, ReShade) that still reported a freed buffer had it bound again and crashed
+				// in d3d11 on 'tm'. The frame's done with it, so it's cleared first and ImGui puts back nothing
+				context->ClearState();
+
 				// Bind backbuffer.
 				context->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
 
@@ -255,6 +398,7 @@ namespace ImGui::Renderer
 			}
 		}
 
+		MenuHooks::s_drawAfter = std::exchange(MenuHooks::s_lastCaller, nullptr);
 		return OriginalPresent(pSwapChain, SyncInterval, Flags);
 	}
 
@@ -301,7 +445,7 @@ namespace ImGui::Renderer
 				io.ConfigFlags = ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NoMouseCursorChange;
 				io.IniFilename = nullptr;
 
-				if (!SKSE::ImGui_ImplSkyrim_Init()) {
+				if (!SKSE::ImGui_ImplSkyrim_Init(desc.OutputWindow)) {
 					logger::error("ImGui initialization failed (Skyrim platform).");
 					return;
 				}
@@ -354,8 +498,10 @@ namespace ImGui::Renderer
 	{
 		static void thunk(RE::IMenu* a_menu)
 		{
-			// Only draw ImGui on the HUDMenu if the CursorMenu isn't going to do it for us
-			if (!s_renderedThisFrame.exchange(true)) {
+			// Only draw ImGui on the HUDMenu if the CursorMenu isn't going to do it for us, which it can't while 'tm' hides the menus
+			const auto ui = RE::UI::GetSingleton();
+			const bool cursorDraws = ui && ui->IsShowingMenus() && ui->IsMenuOpen(RE::CursorMenu::MENU_NAME);
+			if (ui && !cursorDraws && !s_renderedThisFrame.exchange(true)) {
 				Draw();
 			}
 

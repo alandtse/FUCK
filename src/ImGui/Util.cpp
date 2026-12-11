@@ -4,6 +4,7 @@
 #include "Renderer.h"
 #include "Styles.h"
 #include "Util.h"
+#include "Widgets.h"
 
 #include "System/Input.h"
 
@@ -20,15 +21,14 @@ namespace ImGui
 
 		auto*      drawList     = GetBackgroundDrawList();
 		const auto newWindowPos = ImVec2{ window->Pos.x - borderSize, window->Pos.y - borderSize };
+		const auto extendedBB   = ImRect(newWindowPos, newWindowPos + ImVec2(window->Size.x + 2 * borderSize, window->Size.y + 2 * borderSize));
 
-		float extendedRounding = window->WindowRounding > 0.0f ? window->WindowRounding + borderSize : 0.0f;
+		// Inverted corners are centred on the corner itself, so the window's own rounding lines up with it
+		float extendedRounding = 0.0f;
+		if (window->WindowRounding > 0.0f)
+			extendedRounding = UseInvertedCorners() ? window->WindowRounding : window->WindowRounding + borderSize;
 
-		drawList->AddRect(
-			newWindowPos,
-			newWindowPos + ImVec2(window->Size.x + 2 * borderSize, window->Size.y + 2 * borderSize),
-			GetColorU32(ImGuiCol_WindowBg),
-			extendedRounding,
-			0, borderSize);
+		AddThemedRect(drawList, extendedBB, GetColorU32(ImGuiCol_WindowBg), extendedRounding, borderSize);
 	}
 
 	void SeparatorThick()
@@ -50,8 +50,68 @@ namespace ImGui
 		window->DrawList->AddRectFilled(bb.Min, bb.Max, GetUserStyleColorU32(USER_STYLE::kSeparator));
 	}
 
+	// Labels use the light face, as the game's menus do, but only while FUCK's own font is current, so a font a plugin pushed is kept
+	ImFont* GetLabelFont()
+	{
+		auto fonts = MANAGER(IconFont);
+		return GetFont() == fonts->GetRegularFont() ? fonts->GetLightFont() : GetFont();
+	}
+
+	// Whether the mouse is over a row, or the gamepad or keyboard's focus is on something in it, so its label lights up
+	bool IsRowLit(const ImRect& a_row)
+	{
+		ImGuiContext& g      = *GImGui;
+		ImGuiWindow*  window = g.CurrentWindow;
+		if (!window || (window->Flags & ImGuiWindowFlags_NoInputs) || (g.CurrentItemFlags & ImGuiItemFlags_Disabled))
+			return false;
+
+		// Not while something elsewhere is held, such as a slider being dragged past this row
+		const bool free = g.ActiveId == 0 || g.ActiveId == g.HoveredId;
+		if (free && g.HoveredWindow == window && IsMouseHoveringRect(a_row.Min, a_row.Max, false))
+			return true;
+
+		return g.NavCursorVisible && g.NavWindow == window && g.NavId != 0 && a_row.Overlaps(WindowRectRelToAbs(window, window->NavRectRel[g.NavLayer]));
+	}
+
+	// Labels are dimmed at rest and lit while their row is, as the game's menus do. A share of the text colour, so it suits any style
+	ImU32 GetLabelColour(bool a_lit)
+	{
+		constexpr float REST_ALPHA = 0.7f;
+		return GetColorU32(ImGuiCol_Text, a_lit ? 1.0f : REST_ALPHA);
+	}
+
+	// A faint band behind a lit row, strongest at its middle and fading out to either end, in the text colour so it suits any style
+	void DrawRowHighlight(const ImRect& a_row)
+	{
+		constexpr float PEAK_ALPHA = 0.06f;
+		const ImU32     clear      = GetColorU32(ImGuiCol_Text, 0.0f);
+		const ImU32     peak       = GetColorU32(ImGuiCol_Text, PEAK_ALPHA);
+		const float     middle     = std::floor((a_row.Min.x + a_row.Max.x) * 0.5f);
+
+		auto* drawList = GetWindowDrawList();
+		drawList->AddRectFilledMultiColor(a_row.Min, { middle, a_row.Max.y }, clear, peak, peak, clear);
+		drawList->AddRectFilledMultiColor({ middle, a_row.Min.y }, a_row.Max, peak, clear, clear, peak);
+	}
+
+	// The gap above a labelled row, the item spacing's Y, so rows space themselves evenly whatever widgets they hold. Not for a
+	// widget on the same line as another, nor the first item in a window
+	void AddRowSpacing()
+	{
+		ImGuiWindow* window = GetCurrentWindow();
+		if (window->SkipItems || window->DC.IsSameLine || window->DC.CursorPos.y <= window->DC.CursorStartPos.y)
+			return;
+
+		const float gap = std::round(Styles::GetSingleton()->user.itemSpacing.y * GetDynamicWidgetScale());
+		if (gap > 0.0f)
+			window->DC.CursorPos.y += gap;
+	}
+
 	void LeftAlignedTextImpl(const char* label)
 	{
+		// A label of its own starts a row, so the row's gap goes above it first
+		if (label && label[0] && !std::string_view(label).starts_with("##"))
+			AddRowSpacing();
+
 		float fullAvailX = GetContentRegionAvail().x;
 		float startX     = GetCursorPosX();
 		float startY     = GetCursorPosY();
@@ -68,7 +128,12 @@ namespace ImGui
 		auto& style          = Styles::GetSingleton()->user;
 
 		if (hasLabel) {
-			rightPaneStart = startX + (fullAvailX * style.widgetSplit) + GetStyle().ItemInnerSpacing.x;
+			// Split from where the region starts rather than the cursor, as AlignedWidgetLayout does, so an indented row's widget lines
+			// up with the rows above it and with far-aligned widgets (checkboxes) beside it, the indent coming out of the label's gap
+			ImGuiWindow* window      = GetCurrentWindow();
+			float        regionStart = window->WorkRect.Min.x - window->Pos.x + window->Scroll.x;
+			float        regionWidth = (startX + fullAvailX) - regionStart;
+			rightPaneStart           = std::max(startX, regionStart + (regionWidth * style.widgetSplit) + GetStyle().ItemInnerSpacing.x);
 
 			float targetHeight = GetFrameHeight();
 			float textH        = GetTextLineHeight();
@@ -76,22 +141,33 @@ namespace ImGui
 			// 0.5f uses ImGui's native FramePadding identically to AlignTextToFramePadding()
 			float offY = style.labelAlign.y == 0.5f ? GetStyle().FramePadding.y : (targetHeight - textH) * style.labelAlign.y;
 
-			ImU32 textColor = GetColorU32(ImGuiCol_Text);
+			// The row runs from the label to the end of the region, the widget's width not being known yet
+			const ImVec2 rowMin = GetCursorScreenPos();
+			const ImRect row(rowMin, { rowMin.x + fullAvailX, rowMin.y + targetHeight });
+			const bool   lit = IsRowLit(row);
+			if (lit)
+				DrawRowHighlight(row);
+			ImU32 textColor = GetLabelColour(lit);
 
 			// Calculate exact screen position
 			ImVec2 screenPos = GetCursorScreenPos();
 			screenPos.y += std::max(0.0f, offY);
 
 			// Draw text directly to bypass layout engine interference and protect multi-widgets
-			GetWindowDrawList()->AddText(GetFont(), GetFontSize(), screenPos, textColor, labelView.data(), labelView.data() + labelView.size());
+			GetWindowDrawList()->AddText(GetLabelFont(), GetFontSize(), screenPos, textColor, labelView.data(), labelView.data() + labelView.size());
 		}
 
 		// Advance cursor to the start of the right pane safely
 		SetCursorPos(ImVec2(rightPaneStart, startY));
 
+		// A width given for this item, or pushed for a run of them, is kept, so several widgets can share a line. Beside a label a
+		// pushed width is held to the right pane, as one pushed for a whole body would otherwise run past its edge
+		const float rightPaneAvail = std::max(1.0f, (startX + fullAvailX) - rightPaneStart);
 		if (!(GImGui->NextItemData.HasFlags & ImGuiNextItemDataFlags_HasWidth)) {
-			float rightPaneAvail = (startX + fullAvailX) - rightPaneStart;
-			SetNextItemWidth(std::max(1.0f, rightPaneAvail));
+			if (GetCurrentWindow()->DC.ItemWidthStack.Size == 0)
+				SetNextItemWidth(rightPaneAvail);
+			else if (hasLabel)
+				SetNextItemWidth(std::min(CalcItemWidth(), rightPaneAvail));
 		}
 	}
 
@@ -123,7 +199,7 @@ namespace ImGui
 
 	void TextColoredWrapped(const ImVec4& col, std::string_view text)
 	{
-		float scale = Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
+		float scale = GetDynamicWidgetScale();
 		if (GetContentRegionAvail().x < 15.0f) {
 			PushStyleColor(ImGuiCol_Text, col);
 			PushTextWrapPos(GetCursorPos().x + (350.0f * scale));
@@ -139,9 +215,48 @@ namespace ImGui
 		}
 	}
 
+	std::string FitTextToWidth(const char* a_text, const char* a_end, float a_maxW, bool* a_cut)
+	{
+		if (!a_end)
+			a_end = a_text + std::strlen(a_text);
+		if (a_cut)
+			*a_cut = false;
+		if (CalcTextSize(a_text, a_end).x <= a_maxW)
+			return std::string(a_text, a_end);
+		if (a_cut)
+			*a_cut = true;
+
+		static constexpr const char* kEllipsis = "...";
+		const float                  avail     = a_maxW - CalcTextSize(kEllipsis).x;
+
+		// The longest run of whole characters that fits, found by halving
+		std::vector<const char*> bounds;
+		for (const char* p = a_text; p < a_end;) {
+			bounds.push_back(p);
+			unsigned int c = 0;
+			p += std::max(1, ImTextCharFromUtf8(&c, p, a_end));
+		}
+		bounds.push_back(a_end);
+
+		std::size_t lo = 0;
+		std::size_t hi = bounds.size() - 1;
+		while (lo < hi) {
+			const std::size_t mid = (lo + hi + 1) / 2;
+			if (CalcTextSize(a_text, bounds[mid]).x <= avail)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+
+		std::string fitted(a_text, bounds[lo]);
+		while (!fitted.empty() && fitted.back() == ' ')
+			fitted.pop_back();
+		return fitted + kEllipsis;
+	}
+
 	void TextWrappedEx(const char* text)
 	{
-		float scale = Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
+		float scale = GetDynamicWidgetScale();
 		if (GetContentRegionAvail().x < 15.0f) {
 			PushTextWrapPos(GetCursorPos().x + (350.0f * scale));
 			TextUnformatted(text);
@@ -180,6 +295,34 @@ namespace ImGui
 		window->DrawList->PathStroke(ColorConvertFloat4ToU32(color), false, thickness);
 	}
 
+	void PlaceTooltipBesideItem(const ImRect& a_item)
+	{
+		// On its right, else its left when the right lacks the room and the left has more, else under it, or over it near the bottom.
+		// Sized from the tooltip as last drawn, as this one isn't yet, so a change of size settles a frame late
+		ImGuiContext& g       = *GImGui;
+		const ImVec2  workMin = GetMainViewport()->WorkPos;
+		const ImVec2  workMax = workMin + GetMainViewport()->WorkSize;
+		char          name[16];
+		ImFormatString(name, IM_ARRAYSIZE(name), "##Tooltip_%02d", g.TooltipOverrideCount);
+		const ImGuiWindow* last = FindWindowByName(name);
+		const ImVec2       size = last ? last->SizeFull : ImVec2(0.0f, 0.0f);
+		const float        gap  = g.Style.ItemSpacing.x;
+
+		const float right = workMax.x - a_item.Max.x - gap;
+		const float left  = a_item.Min.x - workMin.x - gap;
+		if (size.x <= right || size.x <= left || size.x <= 0.0f) {
+			const bool  onLeft = size.x > right && left > right;
+			const float y      = size.y > 0.0f ? std::clamp(a_item.Min.y, workMin.y, std::max(workMin.y, workMax.y - size.y)) : a_item.Min.y;
+			SetNextWindowPos(ImVec2(onLeft ? a_item.Min.x - gap : a_item.Max.x + gap, y), ImGuiCond_Always, ImVec2(onLeft ? 1.0f : 0.0f, 0.0f));
+			return;
+		}
+
+		// Too wide an item for either side, such as a row across its panel
+		const bool  above = a_item.Max.y + gap + size.y > workMax.y && a_item.Min.y - workMin.y > workMax.y - a_item.Max.y;
+		const float x     = std::clamp(a_item.Min.x, workMin.x, std::max(workMin.x, workMax.x - size.x));
+		SetNextWindowPos(ImVec2(x, above ? a_item.Min.y - gap : a_item.Max.y + gap), ImGuiCond_Always, ImVec2(0.0f, above ? 1.0f : 0.0f));
+	}
+
 	void HelpMarker(const char* desc)
 	{
 		ImGuiWindow* window = GetCurrentWindow();
@@ -191,8 +334,8 @@ namespace ImGui
 		ImVec2 textSize = CalcTextSize("(?)", nullptr, true);
 		float  scale    = Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
 
-		float padY = 7.0f * scale;
-		float padX = 8.0f * scale;
+		float padY = 2.0f * scale;
+		float padX = 2.0f * scale;
 
 		float visualH = textSize.y + (padY * 2.0f);
 		float width   = textSize.x + (padX * 2.0f);
@@ -202,6 +345,12 @@ namespace ImGui
 
 		ImVec2 pos = window->DC.CursorPos;
 		ImRect bb(pos, pos + logical_sz);
+
+		// Nudge the interaction/nav bounding box down slightly.
+		// To allieviate the issue of navigation prioritising poorly.
+		float navNudge = 6.0f * scale;
+		bb.Min.y += navNudge;
+		bb.Max.y += navNudge;
 
 		ItemSize(logical_sz);
 		if (!ItemAdd(bb, id)) {
@@ -243,36 +392,42 @@ namespace ImGui
 			float tooltipPad = 12.0f * scale;
 			PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(tooltipPad, tooltipPad));
 
-			ImVec2 origMousePos = GetIO().MousePos;
-			if (anchorToMouse) {
-				GetIO().MousePos.x += 20.0f * scale;
-				GetIO().MousePos.y += 20.0f * scale;
-			} else {
-				float  wrap_width  = GetFontSize() * 35.0f;
-				ImVec2 textSizeEst = CalcTextSize(desc, nullptr, false, wrap_width);
-				float  expectedH   = textSizeEst.y + (tooltipPad * 2.0f);
+			// Following the mouse, ImGui's own offset clears the cursor (see MouseCursorScale), so only the gamepad's needs placing
+			if (!anchorToMouse)
+				PlaceTooltipBesideItem(bbVisual);
 
-				ImVec2 screenMax = GetMainViewport()->WorkPos + GetMainViewport()->WorkSize;
-
-				GetIO().MousePos.x = bbVisual.Min.x;
-
-				if (bbVisual.Max.y + expectedH > screenMax.y) {
-					GetIO().MousePos.y = bbVisual.Min.y - (5.0f * scale);
-				} else {
-					GetIO().MousePos.y = bbVisual.Max.y;
-				}
-			}
-
-			if (BeginTooltip()) {
-				PushTextWrapPos(GetFontSize() * 35.0f);
+			if (BeginTooltipThemed()) {
 				DrawFormattedText(desc);
-				PopTextWrapPos();
 				EndTooltip();
 			}
 
-			GetIO().MousePos = origMousePos;
 			PopStyleVar();
 		}
+	}
+
+	namespace
+	{
+		// A card's picture for this frame's tooltip, shown large over its text (see SetTooltipPicture)
+		struct TooltipPicture
+		{
+			ImTextureID texture{};
+			ImVec2      size{};
+			int         frame = -1;
+		} g_tooltipPicture;
+	}
+
+	void SetTooltipPicture(ImTextureID a_texture, const ImVec2& a_size)
+	{
+		g_tooltipPicture = { a_texture, a_size, GetFrameCount() };
+	}
+
+	float DrawTooltipPicture()
+	{
+		if (g_tooltipPicture.frame != GetFrameCount() || !g_tooltipPicture.texture)
+			return 0.0f;
+		Image(g_tooltipPicture.texture, g_tooltipPicture.size);
+		g_tooltipPicture.frame = -1;
+		return g_tooltipPicture.size.x;
 	}
 
 	void SetTooltipEx(const char* fmt)
@@ -304,53 +459,36 @@ namespace ImGui
 		}
 
 		if (showTooltip) {
-			float scale      = Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
+			float scale      = GetDynamicWidgetScale();
 			float tooltipPad = 12.0f * scale;
 			PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(tooltipPad, tooltipPad));
 
-			ImVec2 origMousePos = GetIO().MousePos;
-			if (anchorToMouse) {
-				GetIO().MousePos.x += 20.0f * scale;
-				GetIO().MousePos.y += 20.0f * scale;
-			} else {
-				ImRect itemBB      = GImGui->LastItemData.Rect;
-				ImVec2 textSizeEst = CalcTextSize(fmt, nullptr, false, -1.0f);
-				float  expectedH   = textSizeEst.y + (tooltipPad * 2.0f);
-				ImVec2 screenMax   = GetMainViewport()->WorkPos + GetMainViewport()->WorkSize;
+			// Following the mouse, ImGui's own offset clears the cursor (see MouseCursorScale), so only the gamepad's needs placing
+			if (!anchorToMouse)
+				PlaceTooltipBesideItem(GImGui->LastItemData.Rect);
 
-				GetIO().MousePos.x = itemBB.Min.x;
-
-				if (itemBB.Max.y + expectedH > screenMax.y) {
-					GetIO().MousePos.y = itemBB.Min.y - (5.0f * scale);
-				} else {
-					GetIO().MousePos.y = itemBB.Max.y;
-				}
-			}
-
-			if (BeginTooltip()) {
+			if (BeginTooltipThemed()) {
+				// Wrap the text at the picture's right edge so it stays aligned with the image.
+				const float picture = DrawTooltipPicture();
+				if (picture > 0.0f)
+					PushTextWrapPos(GetCursorPosX() + picture);
 				DrawFormattedText(fmt);
+				if (picture > 0.0f)
+					PopTextWrapPos();
 				EndTooltip();
 			}
 
-			GetIO().MousePos = origMousePos;
 			PopStyleVar();
 		}
 	}
 
-	// Parses \n into linebreaks and [Brackets] into yellow
+	// Draws [Brackets] in yellow. A translation's written \n is already a line break, as the loader turns it into one
 	void DrawFormattedText(const char* text)
 	{
 		if (!text)
 			return;
 
 		std::string s(text);
-
-		// Un-escape literal "\\n" from translation files into actual newlines
-		size_t pos = 0;
-		while ((pos = s.find("\\n", pos)) != std::string::npos) {
-			s.replace(pos, 2, "\n");
-			pos += 1;  // Advance past the newly inserted '\n'
-		}
 
 		// If there are no brackets, draw normally so native ImGui auto-wrap still functions optimally
 		if (s.find('[') == std::string::npos && s.find(']') == std::string::npos) {
@@ -360,6 +498,9 @@ namespace ImGui
 
 		ImVec4 cHighlight = ImVec4(1.0f, 0.85f, 0.2f, 1.0f);  // Yellow
 		ImVec4 cNormal    = GetStyleColorVec4(ImGuiCol_Text);
+
+		// Lines as close as one wrapped paragraph's, rather than a row gap apart
+		PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(GetStyle().ItemSpacing.x, 0.0f));
 
 		size_t line_start = 0;
 		while (line_start < s.length()) {
@@ -388,14 +529,39 @@ namespace ImGui
 			if (tokens.empty()) {
 				TextUnformatted("");
 			} else {
-				for (size_t i = 0; i < tokens.size(); ++i) {
-					PushStyleColor(ImGuiCol_Text, tokens[i].second ? cHighlight : cNormal);
-					TextUnformatted(tokens[i].first.c_str());
-					PopStyleColor();
+				// Word by word, each with the spaces after it, so the line wraps between words at the wrap width as plain text does. Drawn
+				// a token at a time, a word that came after another on the line would wrap a letter at a time in the little room left
+				const float wrapPos   = GetCurrentWindow()->DC.TextWrapPos;
+				bool        lineStart = true;
+				for (const auto& [run, highlight] : tokens) {
+					PushStyleColor(ImGuiCol_Text, highlight ? cHighlight : cNormal);
+					size_t at = 0;
+					while (at < run.size()) {
+						size_t wordEnd = run.find(' ', at);
+						if (wordEnd == std::string::npos)
+							wordEnd = run.size();
+						size_t pieceEnd = run.find_first_not_of(' ', wordEnd);
+						if (pieceEnd == std::string::npos)
+							pieceEnd = run.size();
+						const char* word = run.c_str() + at;
 
-					if (i < tokens.size() - 1) {
-						SameLine(0.0f, 0.0f);  // Zero spacing keeps the highlighted word attached to punctuation
+						if (!lineStart) {
+							SameLine(0.0f, 0.0f);  // Zero spacing keeps the highlighted word attached to punctuation
+							const float room = wrapPos >= 0.0f ? CalcWrapWidthForPos(GetCursorScreenPos(), wrapPos) : FLT_MAX;
+							if (CalcTextSize(word, run.c_str() + wordEnd).x > room) {
+								NewLine();
+								lineStart = true;
+							}
+						}
+						// A new line doesn't start with the spaces that came before its word
+						if (lineStart)
+							while (*word == ' ' && word < run.c_str() + pieceEnd)
+								++word;
+						TextUnformatted(word, run.c_str() + pieceEnd);
+						lineStart = false;
+						at        = pieceEnd;
 					}
+					PopStyleColor();
 				}
 			}
 
@@ -403,16 +569,17 @@ namespace ImGui
 				break;
 			line_start = line_end + 1;
 		}
+		PopStyleVar();
 	}
 
 	void Header(const char* label)
 	{
-		auto* manager   = FUCKMan::GetSingleton();
 		auto  largeFont = MANAGER(IconFont)->GetLargeFont();
-		float scale     = manager->GetActiveScale() * Renderer::GetResolutionScale();
+		float scale     = GetDynamicWidgetScale();
 		float size      = (largeFont ? largeFont->LegacySize : GetStyle().FontSizeBase) * scale;
 
-		Dummy(ImVec2(0.0f, 12.0f * scale));
+		// Room above to set it apart from what's before. Nothing extra below, as the row under it brings its own gap (AddRowSpacing)
+		Dummy(ImVec2(0.0f, 16.0f * scale));
 
 		PushFont(largeFont, size);
 		PushStyleColor(ImGuiCol_Text, GetUserStyleColorU32(USER_STYLE::kHeaderText));
@@ -552,11 +719,19 @@ namespace ImGui
 	{
 		ImGuiContext& g = *GImGui;
 
-		g.ActiveId        = 0;
+		// A move or init request still in flight would be applied next frame against the window cleared here, which crashes in
+		// NavMoveRequestApplyResult, so they're cancelled first. Focus is let go through ImGui, so its own state goes with it
+		NavMoveRequestCancel();
+		g.NavInitRequest          = false;
+		g.NavInitRequestFromMove  = false;
+		g.NavInitResult.ID        = 0;
+		g.NavNextActivateId       = 0;
+		SetWindowFocus(nullptr);
+
+		ClearActiveID();
 		g.NavId           = 0;
 		g.NavFocusScopeId = 0;
 		g.NavWindow       = nullptr;
-		g.NavInitRequest  = false;
 
 		g.NavCursorVisible         = false;
 		g.NavHighlightItemUnderNav = false;
@@ -568,8 +743,6 @@ namespace ImGui
 			window->NavLastIds[0] = 0;
 			window->NavLastIds[1] = 0;
 		}
-
-		SetWindowFocus(nullptr);
 
 		GetIO().ClearInputKeys();
 		GetIO().ClearEventsQueue();

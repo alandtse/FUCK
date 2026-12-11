@@ -34,6 +34,7 @@ namespace ImGui
 		kItemSpacing,
 		kButtonRounding,
 		kButtonBorderSize,
+		kFrameRounding,
 	};
 
 	class Styles : public REX::Singleton<Styles>
@@ -64,7 +65,6 @@ namespace ImGui
 			// --------------------------------------------------
 			ImVec4 frameBG_Widget{ 1.0f, 1.0f, 1.0f, 0.063f };
 			ImVec4 frameBG_WidgetActive{ 1.0f, 1.0f, 1.0f, 0.2f };
-			ImVec4 button{ 0.0f, 0.0f, 0.0f, 1.0f };
 			ImVec4 separator{ 0.25f, 0.25f, 0.25f, 1.0f };
 			ImVec4 tab{ 0.0f, 0.0f, 0.0f, 0.0f };
 			ImVec4 tabHovered{ 0.0f, 0.0f, 0.0f, 1.0f };
@@ -98,12 +98,13 @@ namespace ImGui
 			// --------------------------------------------------
 			// Layout & Geometry
 			// --------------------------------------------------
-			ImVec2 windowPadding{ 8.0f, 8.0f };
-			ImVec2 itemSpacing{ 8.0f, 4.0f };
-			float  indentSpacing{ 80.0f };
+			ImVec2 windowPadding{ 15.0f, 15.0f };
+			ImVec2 itemSpacing{ 8.0f, 5.0f };  // Y is the gap above each labelled row
+			float  indentSpacing{ 25.0f };
 
 			float  widgetSplit{ 0.5f };
 			ImVec2 labelAlign{ 0.0f, 0.5f };
+			ImVec2 buttonTextOffset{ 0.0f, 0.0f };
 
 			float borderSize{ 4.0f };
 			float buttonBorderSize{ 3.0f };
@@ -113,20 +114,11 @@ namespace ImGui
 
 			float windowRounding{ 0.0f };
 			float frameRounding{ 0.0f };
-			float buttonRounding{ 6.0f };
-			float tabRounding{ 6.0f };
+			bool  invertCorners{ false };  // turns inwards the corners of everything FUCK draws itself that can be rounded
+			float buttonRounding{ 9.0f };
 			float popupRounding{ 0.0f };
 			float scrollbarRounding{ 0.0f };
 			float grabRounding{ 0.0f };
-
-			// --------------------------------------------------
-			// Audio
-			// --------------------------------------------------
-			std::string soundOk{ "UIMenuOKSD" };
-			std::string soundCancel{ "UIMenuCancelSD" };
-			std::string soundFocus{ "UIMenuFocus" };
-			std::string soundPrevNext{ "UIMenuPrevNextSD" };
-			std::string soundTab{ "UIJournalTabsSD" };
 		};
 
 		// --- API ---
@@ -196,20 +188,23 @@ namespace ImGui
 	{
 		if constexpr (std::is_same_v<std::string, T>) {
 			return { a_str, false };
+		} else if constexpr (std::is_same_v<bool, T>) {
+			bool val = (a_str == "true" || a_str == "1" || a_str == "True");
+			return { val, false };
 		} else if constexpr (std::is_same_v<ImVec4, T>) {
-			static srell::regex rgb_pattern("([0-9]+),([0-9]+),([0-9]+),([0-9]+)");
-			static srell::regex hex_pattern("#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})");
+			static boost::regex rgb_pattern("([0-9]+),([0-9]+),([0-9]+),([0-9]+)");
+			static boost::regex hex_pattern("#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})");
 
-			srell::smatch rgb_matches;
-			srell::smatch hex_matches;
+			boost::smatch rgb_matches;
+			boost::smatch hex_matches;
 
-			if (srell::regex_match(a_str, rgb_matches, rgb_pattern)) {
+			if (boost::regex_match(a_str, rgb_matches, rgb_pattern)) {
 				auto red   = std::stoi(rgb_matches[1]);
 				auto green = std::stoi(rgb_matches[2]);
 				auto blue  = std::stoi(rgb_matches[3]);
 				auto alpha = std::stoi(rgb_matches[4]);
 				return { { red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f }, false };
-			} else if (srell::regex_match(a_str, hex_matches, hex_pattern)) {
+			} else if (boost::regex_match(a_str, hex_matches, hex_pattern)) {
 				auto red   = std::stoi(hex_matches[1], 0, 16);
 				auto green = std::stoi(hex_matches[2], 0, 16);
 				auto blue  = std::stoi(hex_matches[3], 0, 16);
@@ -218,9 +213,10 @@ namespace ImGui
 			}
 			return { T(), false };
 		} else if constexpr (std::is_same_v<ImVec2, T>) {
-			static srell::regex vec2_pattern("([0-9\\.]+),([0-9\\.]+)");
-			srell::smatch       matches;
-			if (srell::regex_match(a_str, matches, vec2_pattern)) {
+			// Signed, for offsets
+			static boost::regex vec2_pattern("(-?[0-9\\.]+),(-?[0-9\\.]+)");
+			boost::smatch       matches;
+			if (boost::regex_match(a_str, matches, vec2_pattern)) {
 				auto x = std::stof(matches[1]);
 				auto y = std::stof(matches[2]);
 				return { { x, y }, false };
@@ -236,6 +232,8 @@ namespace ImGui
 	{
 		if constexpr (std::is_same_v<std::string, T>) {
 			return a_style;
+		} else if constexpr (std::is_same_v<bool, T>) {
+			return a_style ? "true" : "false";
 		} else if constexpr (std::is_same_v<ImVec4, T>) {
 			if (a_hex) {
 				return std::format("#{:02X}{:02X}{:02X}{:02X}",

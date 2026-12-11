@@ -1,12 +1,16 @@
 #include "FUCK-Host.h"
 #include "FUCK-Man.h"
 
+#include "Camera/Effects.h"
+#include "Camera/Manager.h"
+#include "Camera/Physics.h"
+
 #include "ImGui/Renderer.h"
 #include "ImGui/Styles.h"
 #include "ImGui/Widgets.h"
 
-#include "System/Compat.h"
 #include "System/Console.h"
+#include "System/Freeze.h"
 #include "System/Hooks.h"
 #include "System/Hotkeys.h"
 #include "System/Input.h"
@@ -29,8 +33,14 @@ extern "C" DLLEXPORT void* RequestFUCK()
 void OnInit(SKSE::MessagingInterface::Message* a_msg)
 {
 	switch (a_msg->type) {
+	case SKSE::MessagingInterface::kPostLoad:
+		Camera::Manager::RegisterSmoothCam();
+		Physics::OnPostLoad();
+		break;
+
 	case SKSE::MessagingInterface::kPostPostLoad:
 		ImGui::Renderer::ConnectVRHelper();
+		Camera::Manager::RequestSmoothCam();
 		break;
 
 	case SKSE::MessagingInterface::kDataLoaded:
@@ -40,22 +50,24 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 
 		Translation::Manager::GetSingleton()->BuildTranslationMap();
 		Console::Install();
-		Compat::ImmersiveHUD::Initialize();
+		Camera::Manager::InstallLateHooks();
+		Physics::OnDataLoaded();
 		ImGui::Styles::GetSingleton()->OnStyleRefresh();
 		MANAGER(Hotkeys)->Enable(true);
 
 		logger::info("FUCK Data Loaded & Hotkeys Enabled");
 		break;
 
+	case SKSE::MessagingInterface::kNewGame:
 	case SKSE::MessagingInterface::kPreLoadGame:
+		Effects::Reset();
 		ImGui::ClearFormCaches();
+		MANAGER(Freeze)->ReleaseAll();
 		break;
 	}
 }
 
-// One DLL for SE/AE/VR: AE 1.6.629+ reads this version data, while SE and VR
-// call SKSEPlugin_Query below.
-extern "C" DLLEXPORT constinit auto SKSEPlugin_Version = []() {
+SKSE_EXPORT constinit auto SKSEPlugin_Version = []() {
 	SKSE::PluginVersionData v;
 	v.PluginVersion(Version::MAJOR);
 	v.PluginName("FUCK");
@@ -67,7 +79,7 @@ extern "C" DLLEXPORT constinit auto SKSEPlugin_Version = []() {
 	return v;
 }();
 
-extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Query(const SKSE::QueryInterface* a_skse, SKSE::PluginInfo* a_info)
+SKSE_PLUGIN_QUERY(const SKSE::QueryInterface* a_skse, SKSE::PluginInfo* a_info)
 {
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name        = "FUCK";
@@ -109,7 +121,7 @@ void InitializeLog()
 	logger::info("FUCK API Version: {}", FUCK_API_VERSION);
 }
 
-extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
+SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 {
 	InitializeLog();
 	SKSE::Init(a_skse, false);
@@ -129,8 +141,9 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
 	Settings::Core.LoadKeybinds([](auto& ini) {
 		MANAGER(Hotkeys)->LoadHotKeys(ini);
 	});
+	MANAGER(Camera)->LoadSettings();
 
-	SKSE::AllocTrampoline(14 * 3);
+	SKSE::AllocTrampoline(14 * 5);
 	Hooks::Install();
 	ImGui::Renderer::Install();
 

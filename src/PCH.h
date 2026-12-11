@@ -23,6 +23,7 @@
 #include <ClibUtil/simpleINI.hpp>
 #include <ClibUtil/string.hpp>
 
+#include <boost/regex.hpp>
 #include <DirectXMath.h>
 #include <DirectXTex.h>
 #include <ankerl/unordered_dense.h>
@@ -30,7 +31,6 @@
 #include <glaze/glaze.hpp>
 #include <rapidfuzz/rapidfuzz_all.hpp>
 #include <spdlog/sinks/basic_file_sink.h>
-#include <srell.hpp>
 #include <xbyak/xbyak.h>
 
 #include "ImGui/Backend/imgui_impl_skyrim.h"
@@ -78,6 +78,9 @@ struct string_hash
 
 template <class D>
 using StringMap = ankerl::unordered_dense::map<std::string, D, string_hash, std::equal_to<>>;
+
+template <class D>
+using StableStringMap = ankerl::unordered_dense::segmented_map<std::string, D, string_hash, std::equal_to<>>;
 
 namespace stl
 {
@@ -127,7 +130,14 @@ namespace stl
 	}
 }
 
-#include "FUCK_API.h"
+#ifdef SKYRIM_AE
+#	define OFFSET(se, ae) ae
+#else
+#	define OFFSET(se, ae) se
+#endif
+
+#define FUCK_API_ENABLE_SIMPLEINI
+#include "API/FUCK_API.h"
 
 #include "System/Translation.h"
 #include "Version.h"

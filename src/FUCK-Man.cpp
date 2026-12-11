@@ -1,39 +1,22 @@
-#include "FUCK-Man.h"
 #include "FUCK-Host.h"
+#include "FUCK-Man.h"
+#include "FUCK-Windows.h"
+
+#include "Camera/Manager.h"
 
 #include "ImGui/Audio.h"
-#include "ImGui/IconsFontAwesome6.h"
 #include "ImGui/IconsFonts.h"
 #include "ImGui/Renderer.h"
 #include "ImGui/Styles.h"
 #include "ImGui/Util.h"
 #include "ImGui/Widgets.h"
 
-#include "System/Compat.h"
 #include "System/Hotkeys.h"
 #include "System/Input.h"
 #include "System/Settings.h"
 #include "System/Utils.h"
 
-struct WindowState
-{
-	bool   isCollapsed  = false;
-	bool   wasCollapsed = false;
-	ImVec2 preCollapseSize{};
-	ImVec2 pos{ -1.0f, -1.0f };
-	ImVec2 size{ -1.0f, -1.0f };
-	bool   hasLoadedPos = false;
-
-	// Live state tracking to prevent host chrome from losing input
-	ImVec2 livePos{ -1.0f, -1.0f };
-	ImVec2 liveSize{ -1.0f, -1.0f };
-	bool   isFocused = false;
-
-	// Chrome hit-testing
-	ImVec2 chromePos{ -1.0f, -1.0f };
-	ImVec2 chromeSize{ -1.0f, -1.0f };
-};
-static StringMap<WindowState> s_windowStates;  // Maps using "PluginName|WindowId"
+#include "API/IconsFontAwesome6.h"
 
 // Auto-Close list for Game Menus
 static constexpr std::array<std::string_view, 18> s_closeOnOpen = {
@@ -48,65 +31,24 @@ static constexpr std::array<std::string_view, 18> s_closeOnOpen = {
 	RE::BookMenu::MENU_NAME.data(),        RE::RaceSexMenu::MENU_NAME.data()
 };
 
-// Helper to keep windows within the visible viewport
-static void ClampWindowToScreen(ImVec2& pos, const ImVec2& size)
+namespace
 {
-	const ImGuiIO& io = ImGui::GetIO();
+	using Config = FUCKMan::FUCKConfig;
 
-	if (io.DisplaySize.x < 100.0f || io.DisplaySize.y < 100.0f) {
-		return;
-	}
-
-	// Simple AABB clamping
-	if (pos.x + size.x > io.DisplaySize.x)
-		pos.x = std::max(0.0f, io.DisplaySize.x - size.x);
-	if (pos.y + size.y > io.DisplaySize.y)
-		pos.y = std::max(0.0f, io.DisplaySize.y - size.y);
-	if (pos.x < 0.0f)
-		pos.x = 0.0f;
-	if (pos.y < 0.0f)
-		pos.y = 0.0f;
+	// FUCK's settings and their INI keys. Only values that differ from the shipped settings.ini are written to the user's INI
+	const FUCK::INI::Fields<Config> kSettingsFields{ "Settings", {
+		{ "iGlobalPauseType",       &Config::globalPauseType       },
+		{ "iInjectSystemMenu",      &Config::injectSystemMenu      },
+		{ "fUserScale",             &Config::userScale             },
+		{ "bSidebarOnRight",        &Config::sidebarOnRight        },
+		{ "bReplaceHelpMenu",       &Config::replaceHelpMenu       },
+		{ "bInjectSettingsSubmenu", &Config::injectSettingsSubmenu },
+		{ "bShowSidebarFilter",     &Config::showSidebarFilter     },
+		{ "bShowSidebarFavourites", &Config::showSidebarFavourites },
+		{ "bGroupFavourites",       &Config::groupFavourites       },
+		{ "sSystemMenuName",        &Config::customSystemMenuName  },
+	} };
 }
-
-// ==================================================
-// Glaze JSON Serialization Structs
-// ==================================================
-struct WindowSaveData
-{
-	float x         = -1.0f;
-	float y         = -1.0f;
-	float w         = -1.0f;
-	float h         = -1.0f;
-	bool  collapsed = false;
-};
-
-struct ToolSaveData
-{
-	bool        bFavourited = false;
-	bool        bHidden     = false;
-	std::string sName       = "";
-	std::string sGroup      = "";
-};
-
-struct PluginSaveData
-{
-	StringMap<ToolSaveData>   tools;
-	StringMap<WindowSaveData> windows;
-};
-
-struct GroupSaveData
-{
-	bool        bFavourited = false;
-	std::string sName       = "";
-	int         iOrder      = 0;
-};
-
-struct WorkspaceSaveData
-{
-	WindowSaveData           mainWindow;
-	StringMap<int>           toolOrder;
-	StringMap<GroupSaveData> groups;
-};
 
 FUCKMan::FUCKMan()
 {
@@ -130,6 +72,7 @@ void FUCKMan::RegisterTool(FUCK::ITool* a_tool)
 		logger::info("FUCK: Attempted to register a Tool with a null Name or PluginName.");
 		return;
 	}
+	logger::info("FUCK: Registering Tool '{}' for plugin '{}'", a_tool->Name(), a_tool->PluginName());
 	std::lock_guard lock(_pendingLock);
 	_pendingCommands.push_back({ PendingCommand::Type::kAddTool, a_tool, nullptr });
 }
@@ -140,6 +83,7 @@ void FUCKMan::RegisterWindow(FUCK::IWindow* a_window)
 		logger::info("FUCK: Attempted to register a Window with a null Id or PluginName.");
 		return;
 	}
+	logger::info("FUCK: Registering Window '{}' for plugin '{}'", a_window->Id(), a_window->PluginName());
 	std::lock_guard lock(_pendingLock);
 	_pendingCommands.push_back({ PendingCommand::Type::kAddWindow, nullptr, a_window });
 }
@@ -148,8 +92,22 @@ void FUCKMan::UnregisterWindow(FUCK::IWindow* a_window)
 {
 	if (!a_window)
 		return;
+
+	// Out of the snapshot straight away, so EnumerateHUDWidgets() doesn't hand it out before the flush
+	{
+		std::lock_guard lock(_snapshotLock);
+		std::erase(_windowSnapshot, a_window);
+	}
+
 	std::lock_guard lock(_pendingLock);
 	_pendingCommands.push_back({ PendingCommand::Type::kRemoveWindow, nullptr, a_window });
+}
+
+// Queued with registrations, so it's safe from any thread and the rebuild includes tools registered alongside it
+void FUCKMan::RefreshTools()
+{
+	std::lock_guard lock(_pendingLock);
+	_pendingCommands.push_back({ PendingCommand::Type::kRefreshTools, nullptr, nullptr });
 }
 
 void FUCKMan::FlushPendingRegistrations()
@@ -173,8 +131,10 @@ void FUCKMan::FlushPendingRegistrations()
 				auto it = std::find_if(_tools.begin(), _tools.end(), [&](FUCK::ITool* existing) {
 					return existing && (strcmp(existing->Name(), tool->Name()) == 0) && (strcmp(existing->PluginName(), tool->PluginName()) == 0);
 				});
-				if (it == _tools.end())
+				if (it == _tools.end()) {
 					_tools.push_back(tool);
+					MarkLayoutDirty();
+				}
 				break;
 			}
 		case PendingCommand::Type::kAddWindow:
@@ -194,213 +154,85 @@ void FUCKMan::FlushPendingRegistrations()
 				auto* win = cmd.window;
 				auto  it  = std::find(_windows.begin(), _windows.end(), win);
 				if (it != _windows.end()) {
+					// Only what the window was doing is dropped. Where the user put it is kept, so it's still saved,
+					// and a window registered again later comes back where it was
 					std::string key = std::format("{}|{}", win->PluginName(), win->Id());
-					s_windowStates.erase(key);
+					if (auto st = s_windowStates.find(key); st != s_windowStates.end()) {
+						WindowState kept;
+						kept.pos             = st->second.pos;
+						kept.size            = st->second.size;
+						kept.hasLoadedPos    = st->second.hasLoadedPos;
+						kept.isCollapsed     = st->second.isCollapsed;
+						kept.preCollapseSize = st->second.preCollapseSize;
+						kept.scale           = st->second.scale;
+						kept.rotation        = st->second.rotation;
+						st->second           = kept;
+					}
 					_windows.erase(it);
 				}
 				break;
 			}
+		case PendingCommand::Type::kRefreshTools:
+			// The layout reads each tool's name, group and visibility when it's rebuilt
+			MarkLayoutDirty();
+			break;
 		}
 	}
+
+	// The windows may have changed, so refresh the copy other threads list them from
+	std::lock_guard lock(_snapshotLock);
+	_windowSnapshot = _windows;
 }
 
 // ==================================================
-// Sidebar & Geometry Management
+// HUD Widgets
 // ==================================================
 
-void FUCKMan::LoadWorkspace()
+void FUCKMan::EnumerateHUDWidgets(void* a_userdata, void (*a_callback)(const char*, const char*, const char*, void*))
 {
-	float scale            = ImGui::Renderer::GetResolutionScale();
-	bool  mainWindowLoaded = false;
+	if (!a_callback)
+		return;
 
-	// Load global workspace settings. (Main Window, Groups & Tool Order)
-	std::string workspacePath = Settings::GetSingleton()->GetWorkspacePath();
-	if (fs::exists(workspacePath)) {
-		WorkspaceSaveData sd;
-		std::string       wBuffer;
-		if (auto err = glz::read_file_json(sd, workspacePath, wBuffer); !err) {
-			// Apply Main Window state
-			if (sd.mainWindow.x != -1.0f && sd.mainWindow.y != -1.0f) {
-				_cfg.windowPos  = { sd.mainWindow.x * scale, sd.mainWindow.y * scale };
-				_cfg.windowSize = { sd.mainWindow.w * scale, sd.mainWindow.h * scale };
-				_isCollapsed    = sd.mainWindow.collapsed;
-
-				_lastSavedPos         = _cfg.windowPos;
-				_lastSavedSize        = _cfg.windowSize;
-				_pendingWindowRestore = true;
-				mainWindowLoaded      = true;
-			}
-
-			for (const auto& [k, v] : sd.toolOrder) {
-				_toolOverrides[k].sortOrder = v;
-			}
-			for (const auto& [k, v] : sd.groups) {
-				_groupOverrides[k].isFavourited = v.bFavourited;
-				_groupOverrides[k].customName   = v.sName;
-				_groupOverrides[k].sortOrder    = v.iOrder;
-			}
-		}
+	// Copied out, so the callback can call back into FUCK without holding the lock
+	std::vector<FUCK::IWindow*> windows;
+	{
+		std::lock_guard lock(_snapshotLock);
+		windows = _windowSnapshot;
 	}
 
-	if (!mainWindowLoaded) {
-		_cfg.windowPos  = { _def.windowPos.x * scale, _def.windowPos.y * scale };
-		_cfg.windowSize = { _def.windowSize.x * scale, _def.windowSize.y * scale };
-		_lastSavedPos   = _cfg.windowPos;
-		_lastSavedSize  = _cfg.windowSize;
-	}
-
-	// Load per-plugin tool states and window geometries.
-	std::string toolsPath = Settings::GetSingleton()->GetToolsPath();
-	if (fs::exists(toolsPath)) {
-		for (const auto& entry : fs::directory_iterator(toolsPath)) {
-			if (entry.path().extension() == ".json") {
-				std::string pluginName = entry.path().stem().string();
-
-				PluginSaveData pd;
-				std::string    pBuffer;
-				if (auto err = glz::read_file_json(pd, entry.path().string(), pBuffer); !err) {
-					for (const auto& [toolName, toolData] : pd.tools) {
-						std::string key                  = std::format("{}|{}", pluginName, toolName);
-						_toolOverrides[key].isFavourited = toolData.bFavourited;
-						_toolOverrides[key].isHidden     = toolData.bHidden;
-						_toolOverrides[key].customName   = toolData.sName;
-						_toolOverrides[key].customGroup  = toolData.sGroup;
-					}
-
-					for (const auto& [winId, winData] : pd.windows) {
-						std::string key = std::format("{}|{}", pluginName, winId);
-						auto&       st  = s_windowStates[key];
-
-						if (winData.x >= 0.0f && winData.y >= 0.0f) {
-							st.pos          = { winData.x * scale, winData.y * scale };
-							st.hasLoadedPos = true;
-						}
-						if (winData.w >= 0.0f && winData.h >= 0.0f) {
-							st.size = { winData.w * scale, winData.h * scale };
-						}
-						st.isCollapsed = winData.collapsed;
-					}
-				}
-			}
-		}
+	for (auto* win : windows) {
+		if (win && (win->GetFlags() & FUCK::WindowFlags::kHideWithHUD))
+			a_callback(win->PluginName(), win->Id(), win->Title(), a_userdata);
 	}
 }
 
-void FUCKMan::SaveWorkspace()
+void FUCKMan::SetWindowAlphaOverride(const char* a_pluginName, const char* a_windowId, float a_alpha)
 {
-	WorkspaceSaveData         sd;
-	StringMap<PluginSaveData> pdMap;
+	if (!a_pluginName || !a_windowId)
+		return;
 
-	// Distribute Tool Overrides
-	for (const auto& [key, over] : _toolOverrides) {
-		auto pipe = key.find('|');
-		if (pipe != std::string::npos) {
-			std::string plugin   = key.substr(0, pipe);
-			std::string toolName = key.substr(pipe + 1);
+	std::string     key = std::format("{}|{}", a_pluginName, a_windowId);
+	std::lock_guard lock(_alphaLock);
+	if (a_alpha < 0.0f)
+		_alphaOverrides.erase(key);
+	else
+		_alphaOverrides[key] = std::min(a_alpha, 1.0f);
+}
 
-			if (over.isFavourited || over.isHidden || !over.customName.empty() || !over.customGroup.empty()) {
-				ToolSaveData td;
-				td.bFavourited = over.isFavourited;
-				td.bHidden     = over.isHidden;
-				td.sName       = over.customName;
-				td.sGroup      = over.customGroup;
+float FUCKMan::GetHUDWidgetAlpha(const FUCK::IWindow* a_win, FUCK::WindowFlags a_flags) const
+{
+	// Only HUD widgets take it, and an editable one stays fully shown while the FUCK menu is open, so it can be placed
+	if (!(a_flags & FUCK::WindowFlags::kHideWithHUD))
+		return 1.0f;
+	if (_isOpen && (a_flags & FUCK::WindowFlags::kEditable))
+		return 1.0f;
 
-				pdMap[plugin].tools[toolName] = td;
-			}
+	std::lock_guard lock(_alphaLock);
+	if (_alphaOverrides.empty())
+		return 1.0f;
 
-			if (over.sortOrder != 0) {
-				sd.toolOrder[key] = over.sortOrder;
-			}
-		}
-	}
-
-	// Distribute Group Overrides
-	for (const auto& [grp, over] : _groupOverrides) {
-		if (over.isFavourited || !over.customName.empty() || over.sortOrder != 0) {
-			GroupSaveData gd;
-			gd.bFavourited = over.isFavourited;
-			gd.sName       = over.customName;
-			gd.iOrder      = over.sortOrder;
-
-			sd.groups[grp] = gd;
-		}
-	}
-
-	// Distribute Main Window Geometry
-	float scale = ImGui::Renderer::GetResolutionScale();
-	if (scale < 0.1f)
-		scale = 1.0f;  // Safety clamp
-
-	sd.mainWindow.x         = _cfg.windowPos.x / scale;
-	sd.mainWindow.y         = _cfg.windowPos.y / scale;
-	sd.mainWindow.w         = _cfg.windowSize.x / scale;
-	sd.mainWindow.h         = _cfg.windowSize.y / scale;
-	sd.mainWindow.collapsed = _isCollapsed;
-
-	// Distribute Window Geometries (External plugins)
-	for (const auto& [key, st] : s_windowStates) {
-		auto pipe = key.find('|');
-		if (pipe != std::string::npos) {
-			std::string plugin = key.substr(0, pipe);
-			std::string winId  = key.substr(pipe + 1);
-
-			bool isCustomPos   = false;
-			bool isUndecorated = false;
-			bool isNoMove      = false;
-			for (auto* w : _windows) {
-				if (w->PluginName() == plugin && w->Id() == winId) {
-					if (w->GetFlags() & FUCK::WindowFlags::kCustomPosition)
-						isCustomPos = true;
-					if (w->GetFlags() & FUCK::WindowFlags::kNoDecoration)
-						isUndecorated = true;
-					if (w->GetFlags() & FUCK::WindowFlags::kNoMove)
-						isNoMove = true;
-					break;
-				}
-			}
-
-			// Skip saving to JSON entirely for custom-positioned or unmovable widgets
-			if (isCustomPos || isNoMove) {
-				continue;
-			}
-
-			WindowSaveData wd;
-			wd.x         = (st.pos.x  >= 0.0f) ? st.pos.x  / scale : -1.0f;
-			wd.y         = (st.pos.y  >= 0.0f) ? st.pos.y  / scale : -1.0f;
-			wd.w         = (st.size.x >= 0.0f) ? st.size.x / scale : -1.0f;
-			wd.h         = (st.size.y >= 0.0f) ? st.size.y / scale : -1.0f;
-			wd.collapsed = !isUndecorated && st.isCollapsed;
-
-			pdMap[plugin].windows[winId] = wd;
-		}
-	}
-
-	// Commit Workspace Settings
-	std::string workspacePath = Settings::GetSingleton()->GetWorkspacePath();
-	fs::create_directories(Settings::Core.GetConfigDirectory());
-	std::string sBuffer;
-	if (auto err = glz::write_file_json(sd, workspacePath, sBuffer); err) {
-		logger::warn("Failed to write to {}", workspacePath);
-	}
-
-	// Commit Per-Plugin Settings
-	std::string toolsPath = Settings::GetSingleton()->GetToolsPath();
-	fs::create_directories(toolsPath);
-
-	for (const auto& [plugin, pd] : pdMap) {
-		std::string path = std::format("{}/{}.json", toolsPath, plugin);
-
-		if (pd.tools.empty() && pd.windows.empty()) {
-			if (fs::exists(path)) {
-				fs::remove(path);
-			}
-		} else {
-			std::string pBuffer;
-			if (auto err = glz::write_file_json(pd, path, pBuffer); err) {
-				logger::warn("Failed to write to {}", path);
-			}
-		}
-	}
+	auto it = _alphaOverrides.find(std::format("{}|{}", a_win->PluginName(), a_win->Id()));
+	return it != _alphaOverrides.end() ? it->second : 1.0f;
 }
 
 // ==================================================
@@ -445,20 +277,101 @@ bool FUCKMan::IsWindowSuppressed(const FUCK::IWindow* win) const
 		}
 	}
 
+	// Hide while the game hides its HUD, or while a HUD manager has faded it right out.
+	// An editable window stays while the FUCK menu is open, so it can still be placed
+	if ((userFlags & FUCK::WindowFlags::kHideWithHUD) && !(_isOpen && (userFlags & FUCK::WindowFlags::kEditable))) {
+		if (IsGameHUDHidden() || GetHUDWidgetAlpha(win, userFlags) <= 0.001f)
+			return true;
+	}
+
 	return false;
+}
+
+// The vanilla HUD's modes in which it shows as normal. The same set SkyUI widgets show in by default
+static bool IsGameplayHUDMode(std::string_view a_mode)
+{
+	return a_mode == "All"         ||
+	       a_mode == "StealthMode" ||
+	       a_mode == "Favor"       ||
+	       a_mode == "Swimming"    ||
+	       a_mode == "HorseMode"   ||
+	       a_mode == "WarHorseMode";
+}
+
+// Whether the game has hidden its HUD. Reads Scaleform, so call it on the UI thread only
+static bool ReadGameHUDHidden(bool a_skipOwnPush)
+{
+	auto* ui = RE::UI::GetSingleton();
+	if (!ui)
+		return false;
+
+	// No HUD at all, or the game has hidden its movie outright
+	auto hud = ui->GetMenu<RE::HUDMenu>();
+	if (!hud || !hud->uiMovie || !hud->uiMovie->GetVisible())
+		return true;
+
+	// The intro cart ride and scenes don't open menus, they switch the HUD's mode ("CartMode", "MovementDisabled", ...).
+	// The last entry is the current one
+	RE::GFxValue modes;
+	if (!hud->uiMovie->GetVariable(&modes, "_root.HUDMovieBaseInstance.HUDModes") || !modes.IsArray())
+		return false;  // Can't tell, so hide nothing
+
+	bool skip = a_skipOwnPush;
+	for (std::uint32_t i = modes.GetArraySize(); i-- > 0;) {
+		RE::GFxValue entry;
+		if (!modes.GetElement(i, &entry) || !entry.IsString())
+			return false;
+
+		const std::string_view mode = entry.GetString();
+
+		// FUCK's own push, hiding the HUD under its menu. The mode beneath it is the game's
+		if (skip && mode == "WorldMapMode") {
+			skip = false;
+			continue;
+		}
+
+		static std::string s_lastMode;
+		if (s_lastMode != mode) {
+			s_lastMode = mode;
+			logger::debug("FUCK: HUD mode {}", s_lastMode);
+		}
+
+		return !IsGameplayHUDMode(mode);
+	}
+
+	return false;
+}
+
+void FUCKMan::RefreshGameHUDState()
+{
+	// One reading in flight at a time, so the result is at most a frame old
+	if (_hudReadQueued.exchange(true))
+		return;
+
+	auto* tasks = SKSE::GetTaskInterface();
+	if (!tasks) {
+		_hudReadQueued.store(false);
+		return;
+	}
+
+	// FUCK pushes WorldMapMode itself while its menu or a kHideHUD window is open (flat only). Read past it
+	const bool skipOwnPush = _isHudHidden && !REL::Module::IsVR();
+
+	tasks->AddUITask([this, skipOwnPush]() {
+		_isGameHUDHidden.store(ReadGameHUDHidden(skipOwnPush));
+		_hudReadQueued.store(false);
+	});
 }
 
 void FUCKMan::UpdateGameState()
 {
-	bool targetSoft    = _apiSoftPause;
-	bool targetHard    = _apiHardPause;
+	bool targetSoft    = _apiSoftPause || !_apiSoftPausers.empty() || MANAGER(Camera)->IsPausing();
+	bool targetHard    = _apiHardPause || !_apiHardPausers.empty();
 	bool targetBlur    = false;
 	bool targetHideHUD = false;
-	bool targetVanity  = _isVanityBlocked;
+	bool targetVanity  = _isVanityBlocked || !_apiVanityBlockers.empty() || MANAGER(Camera)->BlocksVanity();
 
 	// Main menu state.
-	bool targetiHUDDisabled = _isOpen;
-
 	if (_isOpen) {
 		targetVanity  = true;
 		targetHideHUD = true;
@@ -481,16 +394,12 @@ void FUCKMan::UpdateGameState()
 				targetBlur = true;
 			if (f & FUCK::WindowFlags::kBlockVanity)
 				targetVanity = true;
-			if (f & FUCK::WindowFlags::kHideHUD) {
-				targetHideHUD      = true;
-				targetiHUDDisabled = true;
-			}
+			if (f & FUCK::WindowFlags::kHideHUD)
+				targetHideHUD = true;
 		}
 	}
 
 	// Apply States
-	Compat::ImmersiveHUD::SetDisabled(targetiHUDDisabled);
-
 	// HUD
 	if (targetHideHUD != _isHudHidden) {
 		// Flat only: there the menu draws over the game HUD, so it borrows the
@@ -530,10 +439,13 @@ void FUCKMan::UpdateGameState()
 		RE::PlayerCamera::GetSingleton()->GetRuntimeData2().idleTimer = 0.0f;
 	}
 
-	// Scaleform Movie Pausing (to prevent background hover detection)
-	bool blockInput = IsInputBlocked();
+	// RaceMenu's movie handles sculpt mouse releases and schedules the slider reload after loading a preset.
+	// Input stays filtered while the movie advances.
+	const bool blockInput = IsInputBlocked();
 	if (auto ui = RE::UI::GetSingleton()) {
 		if (blockInput) {
+			const bool cameraOnly = ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME) &&
+				MANAGER(Camera)->IsBlockingInput() && !IsInputBlocked(false);
 			for (auto& [name, entry] : ui->menuMap) {
 				if (entry.menu && entry.menu->OnStack() && entry.menu->uiMovie) {
 					if (name == RE::CursorMenu ::MENU_NAME ||
@@ -543,13 +455,25 @@ void FUCKMan::UpdateGameState()
 						name == RE::FaderMenu ::MENU_NAME) {
 						continue;
 					}
+					if (name == RE::RaceSexMenu::MENU_NAME) {
+						RE::GFxValue timer;
+						const auto pendingReload = [&](const char* path) {
+							return entry.menu->uiMovie->GetVariable(&timer, path) && timer.IsNumber();
+						};
+						if (cameraOnly || pendingReload("_root.RaceSexMenuBaseInstance.RaceSexPanelsInstance._reloadInterval") ||
+							pendingReload("root1.Menu_mc._reloadInterval")) {
+							if (_pausedMenus.erase(name.c_str()) != 0)
+								entry.menu->uiMovie->SetPause(false);
+							continue;
+						}
+					}
 					if (_pausedMenus.find(name.c_str()) == _pausedMenus.end()) {
 						entry.menu->uiMovie->SetPause(true);
 						_pausedMenus.insert(name.c_str());
 					}
 				}
 			}
-		} else {
+		} else if (!_pausedMenus.empty()) {
 			for (const auto& name : _pausedMenus) {
 				auto menu = ui->GetMenu(name);
 				if (menu && menu->uiMovie) {
@@ -642,6 +566,7 @@ bool FUCKMan::ProcessAsyncInput(const RE::InputEvent* const* a_event)
 void FUCKMan::ResetSettings()
 {
 	_cfg = _def;
+	ApplyDefaultWindow();
 
 	auto hotkeys = MANAGER(Hotkeys);
 	hotkeys->GetToggleHotkey().Clear();
@@ -672,39 +597,13 @@ void FUCKMan::ResetSettings()
 
 void FUCKMan::LoadSettings(const CSimpleIniA& a_ini)
 {
-	float loadedScale = FUCK::INI::LoadFloat(a_ini, "Settings", "fUserScale", _def.userScale);
-	_cfg.userScale    = std::clamp(loadedScale, 0.5f, 2.0f);
-
-	_cfg.globalPauseType = FUCK::INI::LoadInt(a_ini, "Settings", "iGlobalPauseType", _def.globalPauseType);
-
-	_cfg.sidebarOnRight        = FUCK::INI::LoadBool(a_ini, "Settings", "bSidebarOnRight",        _def.sidebarOnRight);
-	_cfg.injectSystemMenu      = FUCK::INI::LoadBool(a_ini, "Settings", "bInjectSystemMenu",      _def.injectSystemMenu);
-	_cfg.replaceHelpMenu       = FUCK::INI::LoadBool(a_ini, "Settings", "bReplaceHelpMenu",       _def.replaceHelpMenu);
-	_cfg.injectSettingsSubmenu = FUCK::INI::LoadBool(a_ini, "Settings", "bInjectSettingsSubmenu", _def.injectSettingsSubmenu);
-	_cfg.showSidebarFilter     = FUCK::INI::LoadBool(a_ini, "Settings", "bShowSidebarFilter",     _def.showSidebarFilter);
-	_cfg.showSidebarFavourites = FUCK::INI::LoadBool(a_ini, "Settings", "bShowSidebarFavourites", _def.showSidebarFavourites);
-	_cfg.groupFavourites       = FUCK::INI::LoadBool(a_ini, "Settings", "bGroupFavourites",       _def.groupFavourites);
-	_cfg.muteAudio             = FUCK::INI::LoadBool(a_ini, "Settings", "bMuteAudio",             _def.muteAudio);
-
-	_cfg.customSystemMenuName = a_ini.GetValue("Settings", "sSystemMenuName", _def.customSystemMenuName.c_str());
+	kSettingsFields.Load(a_ini, _cfg, _def);
+	_cfg.userScale = std::clamp(_cfg.userScale, 0.5f, 2.0f);
 }
 
 void FUCKMan::SaveSettings(CSimpleIniA& a_ini)
 {
-	FUCK::INI::SaveInt(a_ini, "Settings", "iGlobalPauseType", static_cast<int>(_cfg.globalPauseType), static_cast<int>(_def.globalPauseType));
-
-	FUCK::INI::SaveDouble(a_ini, "Settings", "fUserScale", _cfg.userScale, _def.userScale);
-
-	FUCK::INI::SaveBool(a_ini, "Settings", "bSidebarOnRight",        _cfg.sidebarOnRight,        _def.sidebarOnRight);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bInjectSystemMenu",      _cfg.injectSystemMenu,      _def.injectSystemMenu);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bReplaceHelpMenu",       _cfg.replaceHelpMenu,       _def.replaceHelpMenu);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bInjectSettingsSubmenu", _cfg.injectSettingsSubmenu, _def.injectSettingsSubmenu);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bShowSidebarFilter",     _cfg.showSidebarFilter,     _def.showSidebarFilter);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bShowSidebarFavourites", _cfg.showSidebarFavourites, _def.showSidebarFavourites);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bGroupFavourites",       _cfg.groupFavourites,       _def.groupFavourites);
-	FUCK::INI::SaveBool(a_ini, "Settings", "bMuteAudio",             _cfg.muteAudio,             _def.muteAudio);
-
-	FUCK::INI::SaveString(a_ini, "Settings", "sSystemMenuName", _cfg.customSystemMenuName.c_str(), _def.customSystemMenuName.c_str());
+	kSettingsFields.Save(a_ini, _cfg, _def);
 }
 
 void FUCKMan::Save()
@@ -720,6 +619,23 @@ void FUCKMan::SaveKeybinds()
 void FUCKMan::SetVanityBlocked(bool blocked) { _isVanityBlocked = blocked; }
 void FUCKMan::SetManualHardPause(bool paused) { _apiHardPause = paused; }
 void FUCKMan::SetManualSoftPause(bool paused) { _apiSoftPause = paused; }
+
+namespace
+{
+	void SetAsk(Set<std::string>& a_plugins, const char* a_plugin, bool a_on)
+	{
+		if (!a_plugin)
+			return;
+		if (a_on)
+			a_plugins.emplace(a_plugin);
+		else
+			a_plugins.erase(a_plugin);
+	}
+}
+
+void FUCKMan::SetVanityBlockedBy(const char* plugin, bool blocked) { SetAsk(_apiVanityBlockers, plugin, blocked); }
+void FUCKMan::SetHardPauseBy(const char* plugin, bool paused) { SetAsk(_apiHardPausers, plugin, paused); }
+void FUCKMan::SetSoftPauseBy(const char* plugin, bool paused) { SetAsk(_apiSoftPausers, plugin, paused); }
 void FUCKMan::SetForceCursor(bool force) { _forceCursor = force; }
 void FUCKMan::SuspendRendering(bool suspend) { _suspendRendering = suspend; }
 
@@ -782,9 +698,9 @@ bool FUCKMan::ShouldRenderPassthrough() const
 	return false;
 }
 
-bool FUCKMan::IsInputBlocked() const
+bool FUCKMan::IsInputBlocked(bool a_includeCamera) const
 {
-	if (_isOpen)
+	if (_isOpen || (a_includeCamera && MANAGER(Camera)->IsBlockingInput()))
 		return true;
 
 	ImVec2 mouse = ImGui::GetMousePos();
@@ -848,6 +764,9 @@ void FUCKMan::Open()
 
 	_isOpen = true;
 
+	if (auto ui = RE::UI::GetSingleton())
+		_overConsole = ui->IsMenuOpen(RE::Console::MENU_NAME);
+
 	_isCollapsed = false;
 
 	_forceCursor = false;
@@ -885,6 +804,9 @@ void FUCKMan::Close()
 
 	ImGui::ClearNavState();
 	ImGui::PlayAudio(ImGui::Audio::kCancel);
+
+	// Anything still waiting is written now, rather than half a second from now
+	FlushWorkspace(true);
 }
 
 void FUCKMan::Toggle()
@@ -892,12 +814,67 @@ void FUCKMan::Toggle()
 	_isOpen ? Close() : Open();
 }
 
+// Vanilla DirectionHandler repeat timings. Some weird interactions have led to keys spamming. A lot of logging and testing of input code
+// has led seemingly to the conclusion that the DirectionHandler is being zeroed out by some other code, and this is a workaround to restore it when it's caught.
+namespace DirectionRepeat
+{
+	static constexpr std::ptrdiff_t kDelayOffset    = 0x14;
+	static constexpr std::ptrdiff_t kIntervalOffset = 0x18;
+
+	static float s_delay    = 0.0f;
+	static float s_interval = 0.0f;
+
+	static RE::MenuEventHandler* GetHandler()
+	{
+		// Layout only verified on flat.
+		if (REL::Module::IsVR())
+			return nullptr;
+
+		auto mc = RE::MenuControls::GetSingleton();
+		if (!mc)
+			return nullptr;
+
+		const auto vtbl = RE::VTABLE_DirectionHandler[0].address();
+		for (auto* h : mc->handlers) {
+			if (h && *reinterpret_cast<const std::uintptr_t*>(h) == vtbl)
+				return h;
+		}
+		return nullptr;
+	}
+
+	static void Sync()
+	{
+		auto handler = GetHandler();
+		if (!handler)
+			return;
+
+		auto  base     = reinterpret_cast<std::uint8_t*>(handler);
+		auto& delay    = *reinterpret_cast<float*>(base + kDelayOffset);
+		auto& interval = *reinterpret_cast<float*>(base + kIntervalOffset);
+
+		if (delay > 0.0f && interval > 0.0f) {
+			s_delay    = delay;
+			s_interval = interval;
+		} else if (s_delay > 0.0f && s_interval > 0.0f) {
+			delay    = s_delay;
+			interval = s_interval;
+			logger::info("FUCK: Restored menu direction repeat ({}, {})", s_delay, s_interval);
+		}
+	}
+}
+
 EventResult FUCKMan::ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
 {
 	if (!a_event)
 		return EventResult::kContinue;
 
+	DirectionRepeat::Sync();
+
 	DispatchMenuEvent(a_event->menuName.c_str(), a_event->opening);
+
+	// The console opened over the menu takes the input back, and one shut beneath it leaves nothing to sit over
+	if (a_event->menuName == RE::Console::MENU_NAME)
+		_overConsole = false;
 
 	if (a_event->opening) {
 		if (a_event->menuName == RE::MainMenu::MENU_NAME) {
@@ -927,83 +904,27 @@ EventResult FUCKMan::ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BST
 // CORE RENDER LOOP
 // ==================================================
 
-void FUCKMan::Draw(bool a_passthroughOnly)
+FUCKMan::LayoutMetrics FUCKMan::CalcLayoutMetrics() const
 {
-	FlushPendingRegistrations();
-
-	if (!_workspaceLoaded) {
-		LoadWorkspace();
-		_workspaceLoaded = true;
-	}
-
-	if (auto ui = RE::UI::GetSingleton(); ui && ui->closingAllMenus) {
-		if (_isOpen) {
-			Close();
-			ImGui::ClearNavState();
-		}
-		return;
-	}
-
-	// Close main menu if a forced camera state begins.
-	if (_isOpen) {
-		if (auto camera = RE::PlayerCamera::GetSingleton(); camera && camera->currentState) {
-			const auto activeID = camera->currentState->id;
-			// VR inserts kVR before kThirdPerson, shifting kBleedout; kVATS/kAutoVanity are unshifted
-			const auto bleedoutID = REL::Module::IsVR() ? RE::CameraState::kVRBleedout : RE::CameraState::kBleedout;
-			if (activeID == RE::CameraState::kVATS ||
-				activeID == bleedoutID             ||
-				activeID == RE::CameraState::kAutoVanity) {
-				Close();
-				ImGui::ClearNavState();
-			}
-		}
-	}
-
-	UpdateGameState();
-
-	// ==================================================
-	// LAYOUT METRICS SETUP (Chrome / Unscaled)
-	// ==================================================
 	auto iconArrow = MANAGER(IconFont)->GetStepperRight();
 
-	struct LayoutMetrics
-	{
-		float uiScale;
-		float textH;
-		float padBase;
-
-		float iconAspect;
-		float chromeIconBaseH;  // = 16.0f * uiScale  (userScale intentionally excluded for chrome)
-
-		// Titlebar
-		float titleH;
-		float titleFontSize;
-		float titleIconPadX;
-		float titleIconNudgeY;
-		float titleTextOffsetY;
-
-		// Sidebar
-		float sidebarWidth;
-		float sidebarItemH;
-		float sidebarFontSize;
-		float sidebarIndent;
-	} m;
-
+	LayoutMetrics m;
 	m.uiScale = FUCK::GetResolutionScale();
 	m.textH   = FUCK::GetTextLineHeight();
-	m.padBase = 15.0f * m.uiScale;
+
+	const ImVec2& themePadding = ImGui::Styles::GetSingleton()->user.windowPadding;
+	m.pad                      = { themePadding.x * m.uiScale, themePadding.y * m.uiScale };
 
 	m.iconAspect = (iconArrow && iconArrow->imageSize.y > 0.0f) ? (iconArrow->imageSize.x / iconArrow->imageSize.y) : 1.0f;
 
 	m.chromeIconBaseH = 20.0f * m.uiScale;
 
-	float headerPadding = 3.0f * m.uiScale;
+	m.headerPadding = 3.0f * m.uiScale;
 
 	const float kChromeFontSize = 22.0f * 0.9f * m.uiScale;
 
-	m.titleH           = m.textH + (headerPadding * 2.0f);
 	m.titleFontSize    = kChromeFontSize;
-	m.titleH           = m.titleFontSize + (headerPadding * 4.0f);
+	m.titleH           = m.titleFontSize + (m.headerPadding * 4.0f);
 	m.titleIconPadX    = 8.0f * m.uiScale;
 	m.titleIconNudgeY  = 1.0f * m.uiScale;  // positive = down, negative = up
 	m.titleTextOffsetY = (m.titleH - m.titleFontSize) * 0.5f + (1.0f * m.uiScale);
@@ -1013,440 +934,132 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 	m.sidebarFontSize = kChromeFontSize;
 	m.sidebarIndent   = 15.0f * m.uiScale;
 
-	auto chromeArrow = [&](bool pointsDown, float rowH) {
-		return ImGui::CalcArrowIconParams(m.iconAspect, pointsDown, rowH, m.chromeIconBaseH);
-	};
+	return m;
+}
 
-	// Content scale helper — respects kIgnoreUserScale flag
-	auto pushContentScale = [&](bool ignoreUserScale = false) {
-		_isIgnoringUserScale = ignoreUserScale;
-		_activeScale         = ignoreUserScale ? 1.0f : _cfg.userScale;
+// Content scale, respecting kIgnoreUserScale
+void FUCKMan::PushContentScale(const LayoutMetrics& a_m, bool a_ignoreUserScale)
+{
+	_isIgnoringUserScale = a_ignoreUserScale;
+	_activeScale         = a_ignoreUserScale ? 1.0f : _cfg.userScale;
 
-		float targetFontSize = ImGui::GetStyle().FontSizeBase * _activeScale * m.uiScale;
-		ImGui::PushFont(nullptr, targetFontSize);
+	float targetFontSize = ImGui::GetStyle().FontSizeBase * _activeScale * a_m.uiScale;
+	ImGui::PushFont(nullptr, targetFontSize);
 
-		auto styleUser = ImGui::Styles::GetSingleton()->user;
+	auto styleUser = ImGui::Styles::GetSingleton()->user;
 
-		float spaceX = styleUser.itemSpacing.x * m.uiScale * _activeScale;
-		float spaceY = styleUser.itemSpacing.y * m.uiScale * _activeScale;
+	float spaceX = styleUser.itemSpacing.x * a_m.uiScale * _activeScale;
+	float spaceY = 4.0f * a_m.uiScale * _activeScale;  // the Y setting spaces rows instead (AddRowSpacing), as in Styles::RefreshStyle
 
-		float innerSpaceX = 4.0f * m.uiScale * _activeScale;
-		float innerSpaceY = 4.0f * m.uiScale * _activeScale;
+	float innerSpaceX = 4.0f * a_m.uiScale * _activeScale;
+	float innerSpaceY = 4.0f * a_m.uiScale * _activeScale;
 
-		float indentSpacing = styleUser.indentSpacing;
+	float indentSpacing = styleUser.indentSpacing;
 
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * m.uiScale * _activeScale, 3.0f * m.uiScale * _activeScale));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(spaceX, spaceY));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(innerSpaceX, innerSpaceY));
-		ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, indentSpacing * m.uiScale * _activeScale);
-		ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12.0f * m.uiScale);
-		ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 10.0f * m.uiScale);
-	};
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * a_m.uiScale * _activeScale, 3.0f * a_m.uiScale * _activeScale));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(spaceX, spaceY));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(innerSpaceX, innerSpaceY));
+	ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, indentSpacing * a_m.uiScale * _activeScale);
+	ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12.0f * a_m.uiScale);
+	ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 10.0f * a_m.uiScale);
+}
 
-	auto popContentScale = [&]() {
-		ImGui::PopFont();
-		ImGui::PopStyleVar(6);
-		_activeScale         = _cfg.userScale;
-		_isIgnoringUserScale = false;
-	};
+void FUCKMan::PopContentScale()
+{
+	ImGui::PopFont();
+	ImGui::PopStyleVar(6);
+	_activeScale         = _cfg.userScale;
+	_isIgnoringUserScale = false;
+}
 
-	// ==================================================
-	// OVERLAY RENDER PASS (Fullscreen Transparent Layer)
-	// ==================================================
-	// Belongs on the exclusive-focus panel only.
-	if (!a_passthroughOnly && (_activeTool || ShouldRender())) {
-		ImGui::SetNextWindowPos(ImGui::GetMainViewport()->Pos);
-		ImGui::SetNextWindowSize(ImGui::GetMainViewport()->Size);
+// ==================================================
+// CORE RENDER LOOP
+// ==================================================
 
-		ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
-		                         ImGuiWindowFlags_NoInputs |
-		                         ImGuiWindowFlags_NoBackground |
-		                         ImGuiWindowFlags_NoNav |
-		                         ImGuiWindowFlags_NoBringToFrontOnFocus |
-		                         ImGuiWindowFlags_NoFocusOnAppearing;
+bool FUCKMan::TakeScaleWheel(float a_wheel)
+{
+	if (!_isOpen || !_mainHovered || a_wheel == 0.0f || !Input::Manager::GetSingleton()->IsModifierPressed(FUCK::Modifier::kCtrl))
+		return false;
 
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-		if (ImGui::Begin("##ToolOverlayLayer", nullptr, flags)) {
-			pushContentScale(false);
+	_scaleSteps += a_wheel > 0.0f ? 1 : -1;
+	return true;
+}
 
-			// Overlay logic does a quick check for 'tm' natively. Flat only: see
-			// the same VR gate on the main workspace menu render pass.
-			bool menusHidden = false;
-			if (!REL::Module::IsVR()) {
-				if (auto ui = RE::UI::GetSingleton()) {
-					menusHidden = !ui->IsShowingMenus();
-				}
-			}
+bool FUCKMan::TakeScaleKey(KEY a_key)
+{
+	if (!_isOpen || ImGui::GetIO().WantTextInput || !Input::Manager::GetSingleton()->IsModifierPressed(FUCK::Modifier::kCtrl))
+		return false;
 
-			if (_activeTool && !menusHidden)
-				_activeTool->RenderOverlay();
+	switch (a_key) {
+	case KEY::kEquals:
+	case KEY::kKP_Plus:
+		++_scaleSteps;
+		return true;
+	case KEY::kMinus:
+	case KEY::kKP_Subtract:
+		--_scaleSteps;
+		return true;
+	case KEY::kNum0:
+	case KEY::kKP_0:
+		_scaleReset = true;
+		return true;
+	default:
+		return false;
+	}
+}
 
-			for (auto* tool : _tools) {
-				if (tool != _activeTool && !menusHidden)
-					tool->RenderOverlay();
-			}
+void FUCKMan::Draw(bool a_passthroughOnly)
+{
+	FlushPendingRegistrations();
 
-			for (auto* win : _windows) {
-				// Skip overlays for suppressed windows.
-				if (!IsWindowSuppressed(win)) {
-					win->RenderOverlay();
-				}
-			}
-
-			popContentScale();
-		}
-		ImGui::End();
-		ImGui::PopStyleVar();
+	// A twentieth a step, as the UI Scale slider steps
+	const bool reset = _scaleReset.exchange(false);
+	if (const int steps = _scaleSteps.exchange(0); steps != 0 || reset) {
+		constexpr float STEP = 0.05f;
+		const float     from = reset ? _def.userScale : _cfg.userScale;
+		_cfg.userScale       = std::clamp(std::round((from + steps * STEP) / STEP) * STEP, 0.5f, 2.0f);
+		ImGui::Styles::GetSingleton()->RefreshStyle();
+		Save();
 	}
 
-	// ==================================================
-	// EXTERNAL WINDOWS RENDER PASS
-	// ==================================================
-	for (auto* win : _windows) {
-		// Skip rendering if the game state suppresses the window.
-		if (IsWindowSuppressed(win)) {
-			continue;
-		}
-
-		// In VR, kPassInputToGame windows always render on the separate,
-		// always-on HUD pass instead (see ImGui::Renderer::DrawHud) — split
-		// by which pass this call is for. Flat has no separate pass, so they
-		// stay in the single normal draw there (a_passthroughOnly is always
-		// false on flat; see ImGui::Renderer::Draw).
-		bool isPassthroughWindow = (win->GetFlags() & FUCK::WindowFlags::kPassInputToGame) != 0;
-		if (a_passthroughOnly ? !isPassthroughWindow : (isPassthroughWindow && REL::Module::IsVR())) {
-			continue;
-		}
-
-		const char*       title     = win->Title();
-		FUCK::WindowFlags userFlags = win->GetFlags();
-
-		// --- Setup & State ---
-		std::string key      = std::format("{}|{}", win->PluginName(), win->Id());
-		auto&       winState = s_windowStates[key];
-
-		ImGuiWindowFlags flags = ImGuiWindowFlags_None;
-
-		// --- Flags Setup ---
-		bool noDecoration    = (userFlags & FUCK::WindowFlags::kNoDecoration);
-		bool ignoreUserScale = (userFlags & FUCK::WindowFlags::kIgnoreUserScale);
-		bool noResize        = (userFlags & FUCK::WindowFlags::kNoResize);
-		bool autoResize      = (userFlags & FUCK::WindowFlags::kAutoResize);
-		bool noMove          = (userFlags & FUCK::WindowFlags::kNoMove);
-
-		flags |= ImGuiWindowFlags_NoTitleBar;
-		if (noDecoration) {
-			winState.isCollapsed  = false;
-			winState.wasCollapsed = false;
-			flags |= ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar;
-		} else {
-			flags |= ImGuiWindowFlags_NoScrollbar;
-		}
-
-		if (noResize)
-			flags |= ImGuiWindowFlags_NoResize;
-		if (autoResize)
-			flags |= ImGuiWindowFlags_AlwaysAutoResize;
-		if (noMove)
-			flags |= ImGuiWindowFlags_NoMove;
-
-		bool poppedInvisibleBg = false;
-		if (userFlags & FUCK::WindowFlags::kNoBackground) {
-			if (!IsInputBlocked()) {
-				flags |= ImGuiWindowFlags_NoBackground;
-			} else {
-				// Give kNoBackground windows a 0.1% invisible background so they can be easily dragged.
-				// We also suppress the Border, otherwise ImGui draws a 1px grey frame.
-				ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.001f));
-				ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-				poppedInvisibleBg = true;
-			}
-		}
-
-		// --- Collapse Logic ---
-		bool isCollapsed      = winState.isCollapsed;
-		bool wasCollapsed     = winState.wasCollapsed;
-		winState.wasCollapsed = isCollapsed;
-
-		// Get Metrics from Interface
-		ImVec2 targetSize = win->GetDefaultSize();
-
-		// Handle collapse override
-		if (isCollapsed) {
-			float targetW = (winState.size.x > 0.0f) ? winState.size.x : (winState.preCollapseSize.x > 0.0f) ? winState.preCollapseSize.x :
-			                                                                                                   targetSize.x;
-			targetSize.x  = targetW;
-			flags |= ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_AlwaysAutoResize;
-		} else if (wasCollapsed) {
-			// Prefer the in-session captured pre-collapse size; fall back to persisted size
-			if (winState.preCollapseSize.x > 0.0f)
-				targetSize = winState.preCollapseSize;
-			else if (winState.size.x > 0.0f)
-				targetSize = winState.size;
-		}
-
-		// --- Position Logic ---
-		bool isCustomPos = (userFlags & FUCK::WindowFlags::kCustomPosition);
-
-		if (!isCustomPos) {
-			if (noMove) {
-				// Rigidly enforce the default position for immovable windows
-				ImVec2 defPos = win->GetDefaultPos();
-				ClampWindowToScreen(defPos, targetSize);
-				FUCK::SetNextWindowPos(defPos, ImGuiCond_Always);
-			} else if (winState.hasLoadedPos) {
-				ClampWindowToScreen(winState.pos, targetSize);
-				FUCK::SetNextWindowPos(winState.pos, ImGuiCond_FirstUseEver);  // Applies at game launch
-			} else {
-				// Default position for new windows
-				ImVec2 defPos = win->GetDefaultPos();
-				ClampWindowToScreen(defPos, targetSize);
-				FUCK::SetNextWindowPos(defPos, ImGuiCond_FirstUseEver);
-			}
-		}
-
-		// If AutoResize is active, ImGui shrinks the window dynamically. We bypass hard size forcing.
-		if (!autoResize) {
-			if (isCollapsed) {
-				ImGui::SetNextWindowSizeConstraints(ImVec2(targetSize.x, 0.0f), ImVec2(targetSize.x, FLT_MAX));
-			} else {
-				ImVec2    sz       = ((winState.size.x != -1.0f) ? winState.size : targetSize);
-				ImGuiCond sizeCond = (wasCollapsed || noResize) ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
-				FUCK::SetNextWindowSize(sz, sizeCond);
-			}
-		}
-
-		// --- Host Chrome Interaction Protection ---
-		bool mouseOverChrome = false;
-		if (!noDecoration && !isCustomPos) {
-			ImVec2 mouse      = ImGui::GetMousePos();
-			ImVec2 checkPos   = (winState.livePos.x != -1.0f) ? winState.livePos : (winState.hasLoadedPos ? winState.pos : win->GetDefaultPos());
-			float  checkWidth = (winState.liveSize.x != -1.0f) ? winState.liveSize.x : targetSize.x;
-
-			float paddingY      = (userFlags & FUCK::WindowFlags::kNoBackground) ? 0.0f : m.padBase;
-			float chromeBottomY = checkPos.y + paddingY + m.titleH + 1.0f;
-
-			// When collapsed, the entire window is basically just the chrome + padding.
-			if (winState.isCollapsed) {
-				float checkHeight = (winState.liveSize.y != -1.0f) ? winState.liveSize.y : (paddingY * 2.0f + m.titleH + 1.0f);
-				chromeBottomY     = checkPos.y + checkHeight;
-			}
-
-			winState.chromePos  = checkPos;
-			winState.chromeSize = ImVec2(checkWidth, chromeBottomY - checkPos.y);
-
-			if (mouse.x >= checkPos.x && mouse.x <= checkPos.x + checkWidth && mouse.y >= checkPos.y && mouse.y <= chromeBottomY) {
-				mouseOverChrome = true;
-			}
-		} else {
-			winState.chromePos = ImVec2(-1.0f, -1.0f);
-		}
-
-		bool isDraggingWindow = winState.isFocused && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-		if ((userFlags & FUCK::WindowFlags::kPassInputToGame) && !IsInputBlocked() && !mouseOverChrome && !isDraggingWindow) {
-			flags |= ImGuiWindowFlags_NoInputs;
-		}
-
-		bool open = true;
-
-		if (!noDecoration || (userFlags & FUCK::WindowFlags::kNoBackground)) {
-			// Push 0 padding for decorated windows and background-less overlays
-			FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-		} else {
-			// Give standard padding to frameless windows that still have a solid background panel
-			FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(m.padBase, m.padBase));
-		}
-
-		// Combine the display title with the Host's unique tracking key
-		std::string windowLabel = std::format("{}###{}", title, key);
-
-		// Use the formatted string instead of raw title
-		if (FUCK::BeginWindow(windowLabel.c_str(), &open, flags)) {
-			if (poppedInvisibleBg) {
-				ImGui::PopStyleColor(2);  // Clear WindowBg and Border
-			}
-
-			ImVec2 curPos  = FUCK::GetWindowPos();
-			ImVec2 curSize = FUCK::GetWindowSize();
-
-			// Update live state for chrome protection
-			winState.livePos   = curPos;
-			winState.liveSize  = curSize;
-			winState.isFocused = ImGui::IsWindowFocused();
-
-			// Auto-save settings on move/resize end preventing overwrite during collapse
-			if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-				bool posChanged  = !isCustomPos && !noMove && (std::abs(curPos.x - winState.pos.x) > 1.0f || std::abs(curPos.y - winState.pos.y) > 1.0f);
-				bool sizeChanged = !isCollapsed && (std::abs(curSize.x - winState.size.x) > 1.0f || std::abs(curSize.y - winState.size.y) > 1.0f);
-
-				if (posChanged || sizeChanged) {
-					if (posChanged)
-						winState.pos = curPos;
-					if (sizeChanged)
-						winState.size = curSize;
-					if (posChanged)
-						winState.hasLoadedPos = true;
-					SaveWorkspace();
-				}
-			}
-
-			if (win->GetFlags() & FUCK::WindowFlags::kExtendBorder)
-				FUCK::ExtendWindowPastBorder();
-
-			if (!noDecoration) {
-				// --- Window Chrome Decoration (unscaled) ---
-				float winWidth = FUCK::GetWindowSize().x;
-
-				ImVec2 headerStartCursor = FUCK::GetCursorPos();
-				ImVec2 cursorScreen      = FUCK::GetCursorScreenPos();
-
-				FUCK::BeginGroup();
-
-				// 1. Collapse Icon
-				float iconW = 0.0f;
-
-				if (iconArrow) {
-					// Calculate exact physical dimensions of the arrow first
-					bool pointsDown = !isCollapsed;
-					auto ap         = chromeArrow(pointsDown, m.titleH);
-
-					// Lock horizontal container width to its maximum dimension to prevent shifting on rotation
-					float maxIconDim = std::max(ap.drawSize.x, ap.drawSize.y);
-					float btnWidth   = (m.titleIconPadX * 2.0f) + maxIconDim;
-
-					// Tightly wrap the invisible button around the graphic
-					if (ImGui::InvisibleButton("##CollapseToggle", ImVec2(btnWidth, m.titleH))) {
-						winState.isCollapsed = !isCollapsed;
-						if (!isCollapsed) {
-							// Capture the true live size before we force it to titleH next frame
-							winState.preCollapseSize = FUCK::GetWindowSize();
-							// Also persist it as the canonical size so cross-session restore works
-							winState.size = winState.preCollapseSize;
-						}
-						SaveWorkspace();
-					}
-					bool  isHovered = ImGui::IsItemHovered();
-					ImU32 iconColor = isHovered ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
-
-					float iconOffsetX = (maxIconDim - ap.drawSize.x) * 0.5f;
-
-					ImVec2 drawPos = cursorScreen;
-					drawPos.x += m.titleIconPadX + iconOffsetX;
-					drawPos.y += ap.offsetY + m.titleIconNudgeY;
-
-					ImGui::DrawArrowIcon(ImGui::GetWindowDrawList(), drawPos, ap.drawSize, iconColor,
-						pointsDown ? ImGui::IconDirection::kDown : ImGui::IconDirection::kRight);
-
-					// Give the title text slightly more breathing room past the exact button width
-					iconW = btnWidth + m.titleIconPadX;
-				}
-
-				// 2. Title Text
-				ImFont* baseFont = ImGui::GetFont();
-
-				FUCK::SetCursorPos({ iconW, m.titleTextOffsetY });
-				ImGui::GetWindowDrawList()->AddText(baseFont, m.titleFontSize,
-					FUCK::GetCursorScreenPos(), ImGui::GetColorU32(ImGuiCol_Text), title);
-
-				// 3. Close Button
-				const float btnSize = m.titleH;
-				const float btnX    = winWidth - btnSize - headerPadding;
-
-				FUCK::SetCursorPos({ btnX, 0 });
-				if (ImGui::InvisibleButton("##WinClose", ImVec2(btnSize, btnSize))) {
-					open = false;
-				}
-
-				{
-					const char* xIcon      = ICON_FA_XMARK;
-					float       uiFontSize = ImGui::GetStyle().FontSizeBase * m.uiScale;
-
-					ImGui::PushFont(nullptr, uiFontSize);
-					ImVec2 textSize = ImGui::CalcTextSize(xIcon);
-					ImGui::PopFont();
-
-					ImVec2 btnScreenPos = ImGui::GetItemRectMin();
-					ImVec2 textPos      = {
-                        btnScreenPos.x + (btnSize - textSize.x) * 0.5f,
-                        btnScreenPos.y + (btnSize - textSize.y) * 0.5f + (1.0f * m.uiScale)
-					};
-
-					ImU32 xColor = ImGui::IsItemHovered() ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
-
-					ImGui::GetWindowDrawList()->AddText(
-						baseFont,
-						uiFontSize,
-						textPos,
-						xColor,
-						xIcon);
-				}
-
-				FUCK::EndGroup();
-
-				// Double Click Header Interaction
-				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered()) {
-					if (ImGui::IsItemHovered(ImGuiHoveredFlags_RectOnly)) {
-						winState.isCollapsed = !isCollapsed;
-						if (!isCollapsed) {
-							winState.preCollapseSize = FUCK::GetWindowSize();
-							winState.size            = winState.preCollapseSize;
-						}
-						SaveWorkspace();
-					}
-				}
-
-				// 4. Separator
-				FUCK::SetCursorPos({ headerStartCursor.x, m.titleH });
-				FUCK::SeparatorThick();
-
-				// 5. Content Child (scaled)
-				if (!winState.isCollapsed && !isCollapsed) {
-					FUCK::SetCursorPosX(0.0f);
-
-					FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(m.padBase, m.padBase));
-
-					ImGuiChildFlags  childFlags  = ImGuiChildFlags_AlwaysUseWindowPadding;
-					ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoBackground;
-
-					if (ImGui::BeginChild("##Content", ImVec2(0, 0), childFlags, windowFlags)) {
-						ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
-						pushContentScale(ignoreUserScale);
-						win->Draw();
-						popContentScale();
-						ImGui::PopItemWidth();
-					}
-					ImGui::EndChild();
-
-					FUCK::PopStyleVar();
-				}
-			} else {
-				// --- No Chrome Decoration ---
-				pushContentScale(ignoreUserScale);
-				win->Draw();
-				popContentScale();
-			}
-		}
-		FUCK::EndWindow();
-
-		FUCK::PopStyleVar();
-
-		if (!open) {
-			win->SetOpen(false);
-			UpdateGameState();
-
-			if (!IsInputBlocked()) {
-				MANAGER(Input)->ClearState();
-			}
-		}
+	if (!_workspaceLoaded) {
+		LoadWorkspace();
+		_workspaceLoaded = true;
 	}
 
-	// ==================================================
-	// MAIN FUCK WORKSPACE MENU RENDER PASS
-	// ==================================================
+	// Writes the workspace once changes have settled
+	FlushWorkspace();
 
-	// Check 'tm' natively for the main workspace menu. Flat only: FUCK draws
-	// over the native HUD/menu stack there, so it respects 'tm'. IsShowingMenus()
-	// doesn't track the VR helper's own focus, so this would kill every VR open.
+	// Draw stops being called once nothing is shown, so whatever's still waiting is written as the last thing closes
+	struct FlushWhenHidden
+	{
+		FUCKMan* manager;
+		~FlushWhenHidden()
+		{
+			if (!manager->ShouldRender())
+				manager->FlushWorkspace(true);
+		}
+	} flushWhenHidden{ this };
+
+	if (auto ui = RE::UI::GetSingleton(); ui && ui->closingAllMenus) {
+		if (_isOpen) {
+			Close();
+			ImGui::ClearNavState();
+		}
+		return;
+	}
+
+	// The game's HUD state, for kHideWithHUD windows
+	RefreshGameHUDState();
+
+	UpdateGameState();
+
+	// Before any window is drawn, so it decides who gets the mouse this frame
+	if (_isOpen)
+		ClaimEditHandleHover();
+
+	// If the user hides menus via 'tm', the Skyrim Scaleform cursor becomes invisible.
+	// We force ImGui to draw its own cursor so KBM users aren't clicking blind. Flatrim only.
 	bool menusHidden = false;
 	if (!REL::Module::IsVR()) {
 		if (auto ui = RE::UI::GetSingleton()) {
@@ -1454,35 +1067,129 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 		}
 	}
 
-	if (a_passthroughOnly || !_isOpen || menusHidden)
+	if (menusHidden && IsInputBlocked() && Input::Manager::GetSingleton()->IsInputKBM()) {
+		ImGui::GetIO().MouseDrawCursor = true;
+	} else {
+		ImGui::GetIO().MouseDrawCursor = false;
+	}
+
+	// ImGui's tooltips sit past the mouse by an offset it scales with this, so they clear the game cursor. Only while the
+	// cursor is what places them, as gamepad navigation anchors them to the item instead
+	{
+		const auto* input        = Input::Manager::GetSingleton();
+		const bool  cursorPlaces = input->IsInputKBM() || input->IsCursorMovedByJoystick();
+
+		ImGui::GetStyle().MouseCursorScale = cursorPlaces ? input->GetCursorScale() : 1.0f;
+	}
+
+	// Global mouse click detection for auto-closing flyout windows
+	bool        isAnyMouseDown    = MANAGER(Input)->IsInputDown(Input::Keymap::kMBBase) || MANAGER(Input)->IsInputDown(Input::Keymap::kMBBase + 1);
+	static bool s_wasAnyMouseDown = false;
+	bool        globalMouseClick  = isAnyMouseDown && !s_wasAnyMouseDown;
+	s_wasAnyMouseDown             = isAnyMouseDown;
+
+	const LayoutMetrics m = CalcLayoutMetrics();
+
+	// Belongs on the exclusive-focus panel only.
+	if (!a_passthroughOnly && (_activeTool || ShouldRender()))
+		DrawOverlays(m, menusHidden);
+
+	DrawPluginWindows(m, a_passthroughOnly, globalMouseClick);
+
+	if (a_passthroughOnly || !_isOpen)
 		return;
 
-	ImGui::GetIO().MouseDrawCursor = false;
+	DrawMainWindow(m);
+}
 
-	const float collapsedH = m.titleH * 1.02f;
+// Fullscreen transparent layer for every tool's and window's RenderOverlay()
+void FUCKMan::DrawOverlays(const LayoutMetrics& a_m, bool a_menusHidden)
+{
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->Pos);
+	ImGui::SetNextWindowSize(ImGui::GetMainViewport()->Size);
+
+	ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
+	                         ImGuiWindowFlags_NoInputs |
+	                         ImGuiWindowFlags_NoBackground |
+	                         ImGuiWindowFlags_NoNav |
+	                         ImGuiWindowFlags_NoBringToFrontOnFocus |
+	                         ImGuiWindowFlags_NoFocusOnAppearing;
+
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+	if (ImGui::Begin("##ToolOverlayLayer", nullptr, flags)) {
+		PushContentScale(a_m);
+
+		if (_activeTool && !a_menusHidden) {
+			_currentRenderingPlugin = _activeTool->PluginName();
+			_activeTool->RenderOverlay();
+		}
+
+		for (auto* tool : _tools) {
+			if (tool != _activeTool && !a_menusHidden) {
+				_currentRenderingPlugin = tool->PluginName();
+				tool->RenderOverlay();
+			}
+		}
+
+		for (auto* win : _windows) {
+			// Skip overlays for suppressed windows.
+			if (!IsWindowSuppressed(win)) {
+				_currentRenderingPlugin = win->PluginName();
+				win->RenderOverlay();
+			}
+		}
+
+		_currentRenderingPlugin.clear();
+
+		PopContentScale();
+	}
+	ImGui::End();
+	ImGui::PopStyleVar();
+}
+
+void FUCKMan::DrawMainWindow(const LayoutMetrics& a_m)
+{
+	auto iconArrow   = MANAGER(IconFont)->GetStepperRight();
+	auto chromeArrow = [&](bool pointsDown, float rowH) {
+		return ImGui::CalcArrowIconParams(a_m.iconAspect, pointsDown, rowH, a_m.chromeIconBaseH);
+	};
+
+	const float collapsedH = a_m.titleH * 1.02f;
+
+	// Still at its default, so a font loaded since (a style picked, or loaded after the game started) sizes it as the default would
+	if (_windowIsDefault && MANAGER(IconFont)->GetTextWidthScale() != _defaultWidthScale) {
+		ApplyDefaultWindow();
+		_lastSavedPos         = _cfg.windowPos;
+		_lastSavedSize        = _cfg.windowSize;
+		_pendingWindowRestore = true;
+	}
 
 	if (_pendingWindowRestore) {
 		ClampWindowToScreen(_cfg.windowPos, _cfg.windowSize);
-		FUCK::SetNextWindowPos(_cfg.windowPos, ImGuiCond_Always);
+		if (_windowIsDefault) {
+			_lastSavedPos  = _cfg.windowPos;
+			_lastSavedSize = _cfg.windowSize;
+		}
+		ImGui::SetNextWindowPos(_cfg.windowPos, ImGuiCond_Always);
 		if (!_isCollapsed) {
-			FUCK::SetNextWindowSize(_cfg.windowSize, ImGuiCond_Always);
+			ImGui::SetNextWindowSize(_cfg.windowSize, ImGuiCond_Always);
 		} else {
-			FUCK::SetNextWindowSize(ImVec2(_cfg.windowSize.x, collapsedH), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(_cfg.windowSize.x, collapsedH), ImGuiCond_Always);
 		}
 		_pendingWindowRestore = false;
 	} else {
 		if (_isCollapsed) {
-			FUCK::SetNextWindowSize(ImVec2(_cfg.windowSize.x, collapsedH));
+			ImGui::SetNextWindowSize(ImVec2(_cfg.windowSize.x, collapsedH));
 		} else if (_wasCollapsed && !_isCollapsed) {
-			FUCK::SetNextWindowSize(_cfg.windowSize);
+			ImGui::SetNextWindowSize(_cfg.windowSize);
 		} else {
-			FUCK::SetNextWindowSize(_cfg.windowSize, ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowSize(_cfg.windowSize, ImGuiCond_FirstUseEver);
 		}
 	}
 
 	_wasCollapsed = _isCollapsed;
 
-	FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
 
 	std::string windowTitle = std::format("##{}", "$FUCK_Title"_T);
 	bool        wantsOpen   = true;
@@ -1491,19 +1198,27 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 	if (_isCollapsed)
 		winFlags |= ImGuiWindowFlags_NoResize;
 
-	if (FUCK::BeginWindow(windowTitle.c_str(), &wantsOpen, winFlags)) {
-		FUCK::ExtendWindowPastBorder();
+	// ImGui only rounds window corners outwards, so with inverted corners the background and border are drawn here
+	const bool themedBg = ImGui::PushThemedWindowBg();
+	const bool visible  = ImGui::Begin(windowTitle.c_str(), &wantsOpen, winFlags);
+	ImGui::PopThemedWindowBg(themedBg);
+	_mainHovered = visible && ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+
+	if (visible) {
+		ImGui::ExtendWindowPastBorder();
 
 		if (!_isCollapsed) {
-			_cfg.windowPos  = FUCK::GetWindowPos();
-			_cfg.windowSize = FUCK::GetWindowSize();
+			_cfg.windowPos  = ImGui::GetWindowPos();
+			_cfg.windowSize = ImGui::GetWindowSize();
 
 			// Auto-save settings on move/resize end
 			if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-				if (_cfg.windowPos.x != _lastSavedPos.x || _cfg.windowPos.y != _lastSavedPos.y ||
-					_cfg.windowSize.x != _lastSavedSize.x || _cfg.windowSize.y != _lastSavedSize.y) {
-					_lastSavedPos  = _cfg.windowPos;
-					_lastSavedSize = _cfg.windowSize;
+				// Past a pixel, as ImGui's own rounding of a default window isn't the user moving it
+				const auto moved = [](const ImVec2& a, const ImVec2& b) { return std::abs(a.x - b.x) > 1.0f || std::abs(a.y - b.y) > 1.0f; };
+				if (moved(_cfg.windowPos, _lastSavedPos) || moved(_cfg.windowSize, _lastSavedSize)) {
+					_lastSavedPos    = _cfg.windowPos;
+					_lastSavedSize   = _cfg.windowSize;
+					_windowIsDefault = false;
 					SaveWorkspace();
 				}
 			}
@@ -1511,25 +1226,29 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 
 		// -- Custom Title Bar (unscaled) --
 		{
-			FUCK::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
-			FUCK::BeginGroup();
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+			ImGui::BeginGroup();
 
-			float winWidth = FUCK::GetWindowSize().x;
+			float winWidth = ImGui::GetWindowSize().x;
 
-			ImVec2 cursorScreen = FUCK::GetCursorScreenPos();
+			// Inverted corners cut into the ends of the title bar, so its icons move in clear of them
+			const float cornerInset = themedBg ? ImGui::GetWindowCornerInset() : 0.0f;
+
+			ImVec2 cursorScreen = ImGui::GetCursorScreenPos();
+			cursorScreen.x += cornerInset;
 
 			// 1. Collapse Icon
 			if (iconArrow) {
 				// Calculate exact physical dimensions of the arrow first
 				bool pointsDown = !_isCollapsed;
-				auto ap         = chromeArrow(pointsDown, m.titleH);
+				auto ap         = chromeArrow(pointsDown, a_m.titleH);
 
 				float maxIconDim = std::max(ap.drawSize.x, ap.drawSize.y);
-				float btnWidth   = (m.titleIconPadX * 2.0f) + maxIconDim;
+				float btnWidth   = (a_m.titleIconPadX * 2.0f) + maxIconDim;
 
-				FUCK::SetCursorPos({ 0, 0 });
+				ImGui::SetCursorPos({ cornerInset, 0.0f });
 				// Tightly wrap the invisible button around the graphic
-				if (ImGui::InvisibleButton("##CollapseToggle", ImVec2(btnWidth, m.titleH))) {
+				if (ImGui::InvisibleButton("##CollapseToggle", ImVec2(btnWidth, a_m.titleH))) {
 					_isCollapsed = !_isCollapsed;
 				}
 
@@ -1539,19 +1258,19 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 				float iconOffsetX = (maxIconDim - ap.drawSize.x) * 0.5f;
 
 				ImVec2 drawPos = cursorScreen;
-				drawPos.x += m.titleIconPadX + iconOffsetX;
-				drawPos.y += ap.offsetY + m.titleIconNudgeY;
+				drawPos.x += a_m.titleIconPadX + iconOffsetX;
+				drawPos.y += ap.offsetY + a_m.titleIconNudgeY;
 
 				ImGui::DrawArrowIcon(ImGui::GetWindowDrawList(), drawPos, ap.drawSize, iconColor,
 					pointsDown ? ImGui::IconDirection::kDown : ImGui::IconDirection::kRight);
 			}
 
 			// 2. Close Button
-			float btnSize = m.titleH;
-			float xPos    = winWidth - btnSize - headerPadding;
+			float btnSize = a_m.titleH;
+			float xPos    = winWidth - btnSize - a_m.headerPadding - cornerInset;
 
-			FUCK::SetCursorPos({ xPos, 0.0f });
-			ImVec2 btnCursor = FUCK::GetCursorScreenPos();
+			ImGui::SetCursorPos({ xPos, 0.0f });
+			ImVec2 btnCursor = ImGui::GetCursorScreenPos();
 
 			if (ImGui::InvisibleButton("##CloseBtn", ImVec2(btnSize, btnSize))) {
 				wantsOpen = false;
@@ -1559,7 +1278,7 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 
 			{
 				const char* xIcon      = ICON_FA_XMARK;
-				float       uiFontSize = ImGui::GetStyle().FontSizeBase * m.uiScale;
+				float       uiFontSize = ImGui::GetStyle().FontSizeBase * a_m.uiScale;
 
 				ImGui::PushFont(nullptr, uiFontSize);
 				ImVec2 textSize = ImGui::CalcTextSize(xIcon);
@@ -1567,7 +1286,7 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 
 				ImVec2 textPos = {
 					btnCursor.x + (btnSize - textSize.x) * 0.5f,
-					btnCursor.y + (btnSize - textSize.y) * 0.5f + (1.0f * m.uiScale)
+					btnCursor.y + (btnSize - textSize.y) * 0.5f + (1.0f * a_m.uiScale)
 				};
 
 				ImU32 xColor = ImGui::IsItemHovered() ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
@@ -1580,15 +1299,15 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 					xIcon);
 			}
 
-			FUCK::EndGroup();
-			FUCK::PopStyleVar();
+			ImGui::EndGroup();
+			ImGui::PopStyleVar();
 
 			// Double Click Header
 			if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered()) {
 				ImVec2 mousePos = ImGui::GetMousePos();
-				ImVec2 wP       = FUCK::GetWindowPos();
+				ImVec2 wP       = ImGui::GetWindowPos();
 				if (mousePos.x >= wP.x && mousePos.x <= wP.x + winWidth &&
-					mousePos.y >= wP.y && mousePos.y <= wP.y + m.titleH) {
+					mousePos.y >= wP.y && mousePos.y <= wP.y + a_m.titleH) {
 					_isCollapsed = !_isCollapsed;
 				}
 			}
@@ -1596,456 +1315,57 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 
 		// -- Content --
 		if (!_isCollapsed && !_wasCollapsed) {
-			float contentY = m.titleH;
-			FUCK::SetCursorPos({ 0, contentY });
+			float contentY = a_m.titleH;
+			ImGui::SetCursorPos({ 0, contentY });
 
-			float availHeight = FUCK::GetContentRegionAvail().y;
+			float availHeight = ImGui::GetContentRegionAvail().y;
 
-			// -- Sidebar (unscaled) --
+			// -- Sidebar (unscaled), drawn in FUCK-Sidebar.cpp --
+			ImGuiID sidebarPane = 0;
+			ImGuiID contentPane = 0;
+
 			auto renderSidebar = [&]() {
-				const float topPadding       = 2.0f * m.uiScale;
-				const float bottomPadding    = 2.0f * m.uiScale;
-				const float textVisualOffset = 1.0f * m.uiScale;
-
-				ImFont* regularFont = MANAGER(IconFont)->GetRegularFont();
-
-				auto GetOverrides = [&](FUCK::ITool* t) -> ToolOverrideState& {
-					return _toolOverrides[std::format("{}|{}", t->PluginName(), t->Name())];
-				};
-
-				std::vector<FUCK::ITool*>            favTools;
-				std::vector<FUCK::ITool*>            looseTools;
-				StringMap<std::vector<FUCK::ITool*>> toolGroups;
-
-				FUCK::BeginChild("Sidebar", ImVec2(m.sidebarWidth, availHeight), true, ImGuiWindowFlags_None);
-				{
-					FUCK::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
-					ImVec2 headerStart = FUCK::GetCursorPos();
-					headerStart.y += topPadding;
-
-					// --- HEADER: TOOLS (Centred) ---
-					FUCK::SetCursorPos(headerStart);
-
-					// Bypassing FUCK::PushFont scaling
-					ImGui::PushFont(regularFont, m.sidebarFontSize);
-					float       textHeightCalc = ImGui::GetTextLineHeight();
-					float       sidebarAvailW  = FUCK::GetContentRegionAvail().x;
-					const char* headerText     = "$FUCK_Tools"_T;
-					float       headerW        = ImGui::CalcTextSize(headerText).x;
-
-					FUCK::SetCursorPosX(headerStart.x + (sidebarAvailW - headerW) * 0.5f);
-					FUCK::SetCursorPosY(headerStart.y + (m.sidebarItemH - textHeightCalc) * 0.5f + textVisualOffset);
-					FUCK::Text(headerText);
-					ImGui::PopFont();
-
-					FUCK::SetCursorPos(ImVec2(headerStart.x, headerStart.y + m.sidebarItemH));
-					FUCK::SeparatorThick();
-
-					// --- FILTER BOX ---
-					static char filterBuf[128] = "";
-					if (_cfg.showSidebarFilter) {
-						ImGui::PushFont(regularFont, m.sidebarFontSize * 0.8f);
-						ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * m.uiScale, 6.0f * m.uiScale));
-						ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * m.uiScale);
-						ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f * m.uiScale);
-
-						// Sync background with the active theme's input box styling
-						ImGui::PushStyleColor(ImGuiCol_FrameBg, ImGui::GetUserStyleColorVec4(ImGui::USER_STYLE::kComboBoxTextBox));
-
-						ImGui::SetNextItemWidth(-1.0f);
-						ImGui::InputTextWithHint("##SidebarFilter", "$FUCK_Sidebar_FilterHint"_T, filterBuf, sizeof(filterBuf));
-
-						ImGui::PopStyleColor(1);
-						ImGui::PopStyleVar(3);
-						ImGui::PopFont();
-
-						FUCK::Dummy(ImVec2(0.0f, 4.0f * m.uiScale));
-					}
-
-					bool        filtering = filterBuf[0] != '\0';
-					std::string lowerFilter;
-					if (filtering) {
-						lowerFilter = clib_util::string::tolower(filterBuf);
-					}
-
-					static std::string lowerNameBuffer;
-
-					// Evaluate and distribute tools into collections
-					for (auto* tool : _tools) {
-						if (!tool->ShowInSidebar())
-							continue;
-
-						auto& over = GetOverrides(tool);
-						if (over.isHidden)
-							continue;
-
-						std::string resolvedName = over.customName.empty() ? tool->Name() : over.customName;
-
-						if (filtering) {
-							// Copy to buffer and lower-case in-place to avoid allocations
-							lowerNameBuffer = resolvedName;
-							std::transform(lowerNameBuffer.begin(), lowerNameBuffer.end(), lowerNameBuffer.begin(),
-								[](unsigned char c) { return static_cast<unsigned char>(std::tolower(c)); });
-
-							auto score = rapidfuzz::fuzz::partial_token_ratio(lowerFilter, lowerNameBuffer);
-							if (score < 65.0)
-								continue;
-						}
-
-						if (_cfg.showSidebarFavourites && over.isFavourited) {
-							favTools.push_back(tool);
-						} else {
-							// Use the exact same resolution logic as the Settings Table
-							std::string resolvedGrp = over.customGroup;
-							if (resolvedGrp.empty())
-								resolvedGrp = tool->Group() ? tool->Group() : "";
-							if (resolvedGrp == "##ROOT")
-								resolvedGrp = "";
-
-							if (resolvedGrp.empty())
-								looseTools.push_back(tool);
-							else
-								toolGroups[resolvedGrp].push_back(tool);
-						}
-					}
-
-					auto sortToolsAlphabetically = [&](FUCK::ITool* a, FUCK::ITool* b) {
-						auto& oa = GetOverrides(a);
-						auto& ob = GetOverrides(b);
-						if (oa.sortOrder != ob.sortOrder)
-							return oa.sortOrder < ob.sortOrder;
-						std::string na = oa.customName.empty() ? a->Name() : oa.customName;
-						std::string nb = ob.customName.empty() ? b->Name() : ob.customName;
-						return _stricmp(na.c_str(), nb.c_str()) < 0;
-					};
-
-					auto sortToolsByRegOrder = [&](FUCK::ITool* a, FUCK::ITool* b) {
-						return GetOverrides(a).sortOrder < GetOverrides(b).sortOrder;
-					};
-
-					struct SidebarEntry
-					{
-						const char*                label;
-						const char*                origGroup;
-						bool                       isGroup   = false;
-						FUCK::ITool*               tool      = nullptr;
-						std::vector<FUCK::ITool*>* tools     = nullptr;
-						int                        sortOrder = 0;
-					};
-
-					std::vector<SidebarEntry> entries;
-
-					if (!favTools.empty()) {
-						std::sort(favTools.begin(), favTools.end(), sortToolsAlphabetically);
-						if (_cfg.groupFavourites) {
-							entries.push_back({ "$FUCK_Sidebar_FavouritesGroup"_T, "", true, nullptr, &favTools, -1000000 });
-						} else {
-							for (auto* t : favTools) {
-								auto&       over = GetOverrides(t);
-								const char* name = over.customName.empty() ? t->Name() : over.customName.c_str();
-								entries.push_back({ name, "", false, t, nullptr, -1000000 });
-							}
-						}
-					}
-
-					for (auto* t : looseTools) {
-						auto&       over = GetOverrides(t);
-						const char* name = over.customName.empty() ? t->Name() : over.customName.c_str();
-						entries.push_back({ name, "", false, t, nullptr, over.sortOrder });
-					}
-
-					for (auto& [name, tools] : toolGroups) {
-						std::stable_sort(tools.begin(), tools.end(), sortToolsByRegOrder);
-						auto&       gOver      = _groupOverrides[name];
-						const char* dispName   = gOver.customName.empty() ? name.c_str() : gOver.customName.c_str();
-						int         groupOrder = (_cfg.showSidebarFavourites && gOver.isFavourited) ? -999999 : gOver.sortOrder;
-						entries.push_back({ dispName, name.c_str(), true, nullptr, &tools, groupOrder });
-					}
-
-					std::sort(entries.begin(), entries.end(), [](const SidebarEntry& a, const SidebarEntry& b) {
-						if (a.sortOrder != b.sortOrder)
-							return a.sortOrder < b.sortOrder;
-						return _stricmp(a.label, b.label) < 0;
-					});
-
-					auto  apRight           = chromeArrow(false, m.sidebarItemH);
-					float alignedTextOffset = (m.sidebarIndent * 0.5f) + apRight.drawSize.x + (10.0f * m.uiScale);
-
-					auto RenderSidebarItem = [&](FUCK::ITool* tool, const char* label, float extraIndent = 0.0f) {
-						FUCK::PushID(tool);
-
-						bool  isSelected = (_activeTool == tool);
-						auto& over       = GetOverrides(tool);
-
-						// Cache both Screen and Window positions before the Selectable moves the cursor!
-						const auto startScreenPos = FUCK::GetCursorScreenPos();
-						const auto startPos       = FUCK::GetCursorPos();
-
-						// Draw Selectable (Full width background & highlight)
-						if (FUCK::Selectable("##SidebarItem", isSelected, ImGuiSelectableFlags_AllowOverlap, ImVec2(0, m.sidebarItemH))) {
-							if (_activeTool != tool) {
-								if (_activeTool) {
-									FUCK::AbortBinding();
-									_activeTool->OnClose();
-								}
-								ImGui::PlayAudio(ImGui::Audio::kOk);
-								_activeTool = tool;
-								_activeTool->OnOpen();
-							}
-						}
-
-						bool itemHovered = FUCK::IsItemHovered(0);
-						bool itemFocused = FUCK::IsItemFocused();
-
-						// Add Gamepad 'Y' shortcut to favourite tools on the sidebar
-						if ((itemHovered || itemFocused) && FUCK::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) {
-							over.isFavourited = !over.isFavourited;
-							SaveWorkspace();
-						}
-
-						ImVec2 endPos = FUCK::GetCursorPos();  // Save position after selectable
-
-						// Bypassing FUCK::PushFont scaling
-						ImGui::PushFont(regularFont, m.sidebarFontSize);
-						float textY = startPos.y + (m.sidebarItemH - textHeightCalc) * 0.5f + textVisualOffset;
-
-						FUCK::SetCursorPos({ startPos.x + alignedTextOffset + extraIndent, textY });
-						FUCK::Text(label);
-
-						// Draw Star
-						if (_cfg.showSidebarFavourites && (over.isFavourited || itemHovered)) {
-							const char* starIcon     = ICON_FA_STAR;
-							float       starScale    = 0.85f;
-							float       starFontSize = m.sidebarFontSize * starScale;
-
-							ImGui::PushFont(regularFont, starFontSize);
-							ImVec2 starSize = ImGui::CalcTextSize(starIcon);
-							ImGui::PopFont();
-
-							float starX = startScreenPos.x + sidebarAvailW - starSize.x - (15.0f * m.uiScale);
-							float starY = startScreenPos.y + (m.sidebarItemH - starFontSize) * 0.5f - (1.0f * m.uiScale);
-
-							// Hit-testing logic bypassing ImGui Item overlap clashing
-							ImRect starBB(
-								ImVec2(starX - (5.0f * m.uiScale), startScreenPos.y),
-								ImVec2(starX + starSize.x + (5.0f * m.uiScale), startScreenPos.y + m.sidebarItemH));
-							bool starHovered = ImGui::IsMouseHoveringRect(starBB.Min, starBB.Max);
-
-							if (starHovered && FUCK::IsMouseClicked(0)) {
-								over.isFavourited = !over.isFavourited;
-								SaveWorkspace();
-							}
-
-							ImU32 starCol = starHovered ? IM_COL32(255, 255, 100, 255) : (over.isFavourited ? IM_COL32(255, 215, 0, 255) : IM_COL32(150, 150, 150, 150));
-
-							ImGui::GetWindowDrawList()->AddText(regularFont, starFontSize,
-								ImVec2(starX, starY),
-								starCol, starIcon);
-						}
-
-						ImGui::PopFont();
-						FUCK::SetCursorPos(endPos);  // Restore cursor to next line
-						FUCK::PopID();
-					};
-
-					auto RenderSidebarGroup = [&](const char* groupName, const char* origGroup, std::vector<FUCK::ITool*>& tools) {
-						// Bypassing FUCK::PushFont scaling
-						ImGui::PushFont(regularFont, m.sidebarFontSize);
-
-						// Custom TreeNode rendering
-						ImGui::PushID(groupName);
-						ImGuiWindow* window = ImGui::GetCurrentWindow();
-						ImGuiID      id     = window->GetID(groupName);
-						bool         isOpen = window->DC.StateStorage->GetInt(id, 0);
-
-						ImVec2 pos = window->DC.CursorPos;
-						ImRect bb(pos, pos + ImVec2(FUCK::GetContentRegionAvail().x, m.sidebarItemH));
-
-						ImGui::ItemSize(bb);
-						if (ImGui::ItemAdd(bb, id)) {
-							bool hovered, held;
-							if (ImGui::ButtonBehavior(bb, id, &hovered, &held, 0)) {
-								isOpen = !isOpen;
-								window->DC.StateStorage->SetInt(id, isOpen);
-								ImGui::PlayAudio(isOpen ? ImGui::Audio::kFocus : ImGui::Audio::kCancel);
-							}
-							if (hovered)
-								ImGui::RenderFrame(bb.Min, bb.Max, ImGui::GetColorU32(ImGuiCol_HeaderHovered), false);
-
-							bool isFocused = ImGui::IsItemFocused();
-
-							// Add Gamepad 'Y' shortcut to favourite groups on the sidebar
-							if ((hovered || isFocused) && FUCK::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) {
-								if (origGroup && origGroup[0] != '\0') {
-									auto& gOver        = _groupOverrides[origGroup];
-									gOver.isFavourited = !gOver.isFavourited;
-									SaveWorkspace();
-								}
-							}
-
-							// Draw chevron
-							if (iconArrow) {
-								ImU32 col   = ImGui::GetDynamicTextColor(hovered);
-								bool  pDown = isOpen;
-								auto  ap    = chromeArrow(pDown, m.sidebarItemH);
-
-								ImVec2 drawPos = {
-									pos.x + (m.sidebarIndent * 0.5f),
-									pos.y + ap.offsetY + textVisualOffset
-								};
-								ImGui::DrawArrowIcon(window->DrawList, drawPos, ap.drawSize, col,
-									pDown ? ImGui::IconDirection::kDown : ImGui::IconDirection::kRight);
-							}
-
-							float textY = bb.Min.y + (m.sidebarItemH - ImGui::CalcTextSize(groupName).y) * 0.5f + textVisualOffset;
-							ImGui::RenderText({ pos.x + alignedTextOffset, textY }, groupName);
-
-							// Draw Star
-							if (origGroup && origGroup[0] != '\0') {
-								bool isFav = false;
-
-								// Transparent lookup
-								auto it = _groupOverrides.find(origGroup);
-								if (it != _groupOverrides.end()) {
-									isFav = it->second.isFavourited;
-								}
-
-								if (_cfg.showSidebarFavourites && (isFav || hovered)) {
-									const char* starIcon     = ICON_FA_STAR;
-									float       starScale    = 0.85f;
-									float       starFontSize = m.sidebarFontSize * starScale;
-
-									ImGui::PushFont(regularFont, starFontSize);
-									ImVec2 starSize = ImGui::CalcTextSize(starIcon);
-									ImGui::PopFont();
-
-									float starX = bb.Min.x + sidebarAvailW - starSize.x - (15.0f * m.uiScale);
-									float starY = bb.Min.y + (m.sidebarItemH - starFontSize) * 0.5f - (1.0f * m.uiScale);
-
-									// Hit-testing logic bypassing ImGui Item overlap clashing
-									ImRect starBB(
-										ImVec2(starX - (5.0f * m.uiScale), bb.Min.y),
-										ImVec2(starX + starSize.x + (5.0f * m.uiScale), bb.Min.y + m.sidebarItemH));
-									bool starHovered = ImGui::IsMouseHoveringRect(starBB.Min, starBB.Max);
-
-									if (starHovered && FUCK::IsMouseClicked(0)) {
-										isFav                                   = !isFav;
-										_groupOverrides[origGroup].isFavourited = isFav;
-										SaveWorkspace();
-									}
-
-									ImU32 starCol = starHovered ? IM_COL32(255, 255, 100, 255) : (isFav ? IM_COL32(255, 215, 0, 255) : IM_COL32(150, 150, 150, 150));
-
-									ImGui::GetWindowDrawList()->AddText(regularFont, starFontSize,
-										ImVec2(starX, starY),
-										starCol, starIcon);
-								}
-							}
-						}
-
-						if (isOpen) {
-							for (auto* tool : tools) {
-								auto&       over         = GetOverrides(tool);
-								const char* resolvedName = over.customName.empty() ? tool->Name() : over.customName.c_str();
-								RenderSidebarItem(tool, resolvedName, m.sidebarIndent);
-							}
-						}
-
-						ImGui::PopID();
-						ImGui::PopFont();
-					};
-
-					for (auto& entry : entries) {
-						if (entry.isGroup) {
-							RenderSidebarGroup(entry.label, entry.origGroup, *entry.tools);
-						} else {
-							RenderSidebarItem(entry.tool, entry.label);
-						}
-					}
-
-					// --- FOOTER: SETTINGS (Centred) ---
-					float childHeight     = FUCK::GetWindowSize().y;
-					float separatorHeight = 1.0f;
-					float settingsY       = childHeight - m.sidebarItemH - bottomPadding;
-
-					float minSettingY = FUCK::GetCursorPos().y + separatorHeight;
-					if (settingsY < minSettingY)
-						settingsY = minSettingY;
-
-					FUCK::SetCursorPosY(settingsY - separatorHeight);
-					FUCK::SeparatorThick();
-
-					FUCK::SetCursorPosY(settingsY);
-					{
-						auto*      settingsTool = &_settingsTool;
-						bool       isSelected   = (_activeTool == settingsTool);
-						const auto cursorPos    = FUCK::GetCursorPos();
-
-						if (FUCK::Selectable("##SETTINGS", isSelected, 0, ImVec2(0, m.sidebarItemH))) {
-							if (_activeTool != settingsTool) {
-								if (_activeTool) {
-									FUCK::AbortBinding();
-									_activeTool->OnClose();
-								}
-								PlayAudio(ImGui::Audio::kOk);
-								_activeTool = settingsTool;
-								_activeTool->OnOpen();
-							}
-						}
-
-						ImVec2 endPos = FUCK::GetCursorPos();
-						FUCK::SetCursorPos(cursorPos);
-
-						// Bypassing FUCK::PushFont scaling
-						ImGui::PushFont(regularFont, m.sidebarFontSize);
-
-						const char* settingText = "$FUCK_Settings"_T;
-						float       setW        = ImGui::CalcTextSize(settingText).x;
-
-						FUCK::SetCursorPosX(cursorPos.x + (sidebarAvailW - setW) * 0.5f);
-						FUCK::SetCursorPosY(cursorPos.y + (m.sidebarItemH - textHeightCalc) * 0.5f + textVisualOffset);
-						FUCK::Text(settingText);
-
-						ImGui::PopFont();
-						FUCK::SetCursorPos(endPos);
-					}
-					FUCK::PopStyleVar();
-					FUCK::Dummy(ImVec2(0, bottomPadding));
-				}
-				FUCK::EndChild();
+				sidebarPane = DrawSidebar({ a_m.uiScale, a_m.iconAspect, a_m.chromeIconBaseH, a_m.sidebarWidth,
+				                            a_m.sidebarItemH, a_m.sidebarFontSize, a_m.sidebarIndent }, availHeight);
 			};
 
 			// -- Content (scaled) --
 			auto renderContent = [&](float width) {
-				FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(m.padBase, m.padBase));
-				FUCK::BeginChild("Content", ImVec2(width, availHeight), true, ImGuiChildFlags_AlwaysUseWindowPadding);
+				ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, a_m.pad);
+				// Padded even when the theme's border size is 0, as ImGui drops a child's padding when it has no border
+				ImGui::BeginChildThemed("Content", ImVec2(width, availHeight), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+				contentPane = FUCK::BeginNavPane();
 				{
-					pushContentScale(false);
+					PushContentScale(a_m);
 					if (_activeTool)
 						_activeTool->Draw();
 					else
-						FUCK::CenteredText("$FUCK_NoToolSelected"_T, true);
+						ImGui::CenteredText("$FUCK_NoToolSelected"_T, true);
 
-					popContentScale();
+					PopContentScale();
 				}
-				FUCK::EndChild();
-				FUCK::PopStyleVar();
+				ImGui::EndChild();
+				ImGui::PopStyleVar();
 			};
 
 			if (_cfg.sidebarOnRight) {
-				float contentWidth = FUCK::GetContentRegionAvail().x - m.sidebarWidth - FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+				float contentWidth = ImGui::GetContentRegionAvail().x - a_m.sidebarWidth - ImGui::GetStyle().ItemSpacing.x;
 				renderContent(contentWidth);
-				FUCK::SameLine();
+				ImGui::SameLine();
 				renderSidebar();
 			} else {
 				renderSidebar();
-				FUCK::SameLine();
+				ImGui::SameLine();
 				renderContent(0.0f);
 			}
+			if (_cfg.sidebarOnRight)
+				FUCK::NavHandoff(contentPane, sidebarPane);
+			else
+				FUCK::NavHandoff(sidebarPane, contentPane);
 		}
 	}
-	FUCK::EndWindow();
-	FUCK::PopStyleVar();
+	ImGui::End();
+	ImGui::PopStyleVar();
 
 	if (!wantsOpen)
 		Close();

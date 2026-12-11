@@ -3,9 +3,12 @@
 #include "IconsFonts.h"
 #include "Renderer.h"
 #include "Styles.h"
+#include "Util.h"
 
 #include "System/Settings.h"
 #include "System/Utils.h"
+
+#include "API/IconsFontAwesome6.h"
 
 #include <shellapi.h>
 
@@ -121,13 +124,16 @@ namespace ImGui
 
 	float Styles::GetVar(USER_STYLE a_style) const
 	{
-		float scale = Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
+		// Follow the current font size, so PushScale and PushFont reach button borders and rounding too
+		float scale = ImGui::GetCurrentContext() ? GetDynamicWidgetScale() : Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
 
 		switch (a_style) {
 		case USER_STYLE::kButtonRounding:
 			return user.buttonRounding * scale;
 		case USER_STYLE::kButtonBorderSize:
 			return user.buttonBorderSize * scale;
+		case USER_STYLE::kFrameRounding:
+			return user.frameRounding * scale;
 		case USER_STYLE::kGridLines:
 			return user.gridThickness * scale;
 		default:
@@ -152,18 +158,47 @@ namespace ImGui
 		auto gameOtf   = Utils::GetDirectoryFiles(settings->GetLegacyFontsPath(), ".otf", true, false);
 		auto csOtf     = Utils::GetDirectoryFiles(settings->GetCSFontsPath(),     ".otf", true, false);
 
-		userFonts.insert(userFonts.end(), gameFonts.begin(), gameFonts.end());
-		userFonts.insert(userFonts.end(),   csFonts.begin(),   csFonts.end());
+		auto appendAndUnique = [](std::vector<std::string>& list, const std::vector<std::string>& ttf, const std::vector<std::string>& otf) {
+			list.insert(list.end(), ttf.begin(), ttf.end());
+			list.insert(list.end(), otf.begin(), otf.end());
+			std::sort(list.begin(), list.end());
+			list.erase(std::unique(list.begin(), list.end()), list.end());
+		};
 
-		userFonts.insert(userFonts.end(), userOtf.begin(), userOtf.end());
-		userFonts.insert(userFonts.end(), gameOtf.begin(), gameOtf.end());
-		userFonts.insert(userFonts.end(),   csOtf.begin(),   csOtf.end());
+		std::vector<std::string> userAll, gameAll, csAll;
+		appendAndUnique(userAll, userFonts, userOtf);
+		appendAndUnique(gameAll, gameFonts, gameOtf);
+		appendAndUnique(csAll, csFonts, csOtf);
 
-		std::sort(userFonts.begin(), userFonts.end());
-		userFonts.erase(std::unique(userFonts.begin(), userFonts.end()), userFonts.end());
+		// Deduplicate across directories to match resolution priority (User > Game > CS)
+		auto removeDuplicates = [](std::vector<std::string>& target, const std::vector<std::string>& reference) {
+			target.erase(std::remove_if(target.begin(), target.end(), [&](const std::string& font) {
+				return std::find(reference.begin(), reference.end(), font) != reference.end();
+			}),
+				target.end());
+		};
 
-		userFonts.insert(userFonts.begin(), "Default");
-		return userFonts;
+		removeDuplicates(gameAll, userAll);
+		removeDuplicates(csAll, userAll);
+		removeDuplicates(csAll, gameAll);
+
+		std::vector<std::string> allFonts;
+		allFonts.push_back("Default");
+
+		if (!userAll.empty()) {
+			allFonts.push_back("##HEADER:" ICON_FA_FOLDER_OPEN "  " + settings->GetUserFontsPath());
+			allFonts.insert(allFonts.end(), userAll.begin(), userAll.end());
+		}
+		if (!gameAll.empty()) {
+			allFonts.push_back("##HEADER:" ICON_FA_FOLDER_OPEN "  " + std::string(settings->GetLegacyFontsPath()));
+			allFonts.insert(allFonts.end(), gameAll.begin(), gameAll.end());
+		}
+		if (!csAll.empty()) {
+			allFonts.push_back("##HEADER:" ICON_FA_FOLDER_OPEN "  " + std::string(settings->GetCSFontsPath()));
+			allFonts.insert(allFonts.end(), csAll.begin(), csAll.end());
+		}
+
+		return allFonts;
 	}
 
 	const std::vector<std::string>& Styles::GetPresets()
@@ -200,13 +235,16 @@ namespace ImGui
 	{
 		std::string lastPreset = "";
 		std::string userFont   = "Default";
+		bool        gameFont   = true;
 
 		Settings::GetSingleton()->Load(FileType::kStyle, [&](auto& ini) {
 			lastPreset = ini.GetValue("Style", "sLastPreset", "");
 			userFont   = ini.GetValue("Style", "sFont", "Default");
+			gameFont   = ini.GetBoolValue("Style", "bGameFont", true);
 		});
 
 		FUCKMan::GetSingleton()->SetCurrentFont(userFont);
+		MANAGER(IconFont)->SetGameFont(gameFont);
 
 		ResetToDefaults(false);
 		GetPresets();
@@ -330,7 +368,6 @@ namespace ImGui
 		// Colours - Widgets
 		SET_VALUE(frameBG_Widget, "Widget", "rBackgroundColor");
 		SET_VALUE(frameBG_WidgetActive, "Widget", "rBackgroundActiveColor");
-		SET_VALUE(button, "ComboBox", "rArrowButtonColor");
 		SET_VALUE(separator, "Widget", "rSeparatorColor");
 		SET_VALUE(tab, "Widget", "rTabColor");
 		SET_VALUE(tabHovered, "Widget", "rTabActiveColor");
@@ -364,24 +401,18 @@ namespace ImGui
 		SET_VALUE(indentSpacing, "Widget", "fIndentSpacing");
 		SET_VALUE(widgetSplit, "Widget", "fWidgetSplit");
 		SET_VALUE(labelAlign, "Widget", "vLabelAlign");
+		SET_VALUE(buttonTextOffset, "Widget", "vButtonTextOffset");
 		SET_VALUE(borderSize, "Window", "fBorderSize");
 		SET_VALUE(buttonBorderSize, "Widget", "fButtonBorderSize");
 		SET_VALUE(gridThickness, "Widget", "fGridThickness");
 		SET_VALUE(iconScale, "Icon", "fScale");
 		SET_VALUE(windowRounding, "Window", "fRounding");
 		SET_VALUE(frameRounding, "Widget", "fFrameRounding");
+		SET_VALUE(invertCorners, "Widget", "bInvertCorners");
 		SET_VALUE(buttonRounding, "Widget", "fButtonRounding");
-		SET_VALUE(tabRounding, "Widget", "fTabRounding");
 		SET_VALUE(popupRounding, "ComboBox", "fPopupRounding");
 		SET_VALUE(scrollbarRounding, "Widget", "fScrollbarRounding");
 		SET_VALUE(grabRounding, "Slider", "fGrabRounding");
-
-		// Audio
-		SET_VALUE(soundOk, "Audio", "sSoundOk");
-		SET_VALUE(soundCancel, "Audio", "sSoundCancel");
-		SET_VALUE(soundFocus, "Audio", "sSoundFocus");
-		SET_VALUE(soundPrevNext, "Audio", "sSoundPrevNext");
-		SET_VALUE(soundTab, "Audio", "sSoundTab");
 
 #undef SET_VALUE
 	}
@@ -408,7 +439,6 @@ namespace ImGui
 		// Colours - Widgets
 		GET_VALUE(frameBG_Widget, "Widget", "rBackgroundColor");
 		GET_VALUE(frameBG_WidgetActive, "Widget", "rBackgroundActiveColor");
-		GET_VALUE(button, "ComboBox", "rArrowButtonColor");
 		GET_VALUE(separator, "Widget", "rSeparatorColor");
 		GET_VALUE(tab, "Widget", "rTabColor");
 		GET_VALUE(tabHovered, "Widget", "rTabActiveColor");
@@ -442,24 +472,18 @@ namespace ImGui
 		GET_VALUE(indentSpacing, "Widget", "fIndentSpacing");
 		GET_VALUE(widgetSplit, "Widget", "fWidgetSplit");
 		GET_VALUE(labelAlign, "Widget", "vLabelAlign");
+		GET_VALUE(buttonTextOffset, "Widget", "vButtonTextOffset");
 		GET_VALUE(borderSize, "Window", "fBorderSize");
 		GET_VALUE(buttonBorderSize, "Widget", "fButtonBorderSize");
 		GET_VALUE(gridThickness, "Widget", "fGridThickness");
 		GET_VALUE(iconScale, "Icon", "fScale");
 		GET_VALUE(windowRounding, "Window", "fRounding");
 		GET_VALUE(frameRounding, "Widget", "fFrameRounding");
+		GET_VALUE(invertCorners, "Widget", "bInvertCorners");
 		GET_VALUE(buttonRounding, "Widget", "fButtonRounding");
-		GET_VALUE(tabRounding, "Widget", "fTabRounding");
 		GET_VALUE(popupRounding, "ComboBox", "fPopupRounding");
 		GET_VALUE(scrollbarRounding, "Widget", "fScrollbarRounding");
 		GET_VALUE(grabRounding, "Slider", "fGrabRounding");
-
-		// Audio
-		GET_VALUE(soundOk, "Audio", "sSoundOk");
-		GET_VALUE(soundCancel, "Audio", "sSoundCancel");
-		GET_VALUE(soundFocus, "Audio", "sSoundFocus");
-		GET_VALUE(soundPrevNext, "Audio", "sSoundPrevNext");
-		GET_VALUE(soundTab, "Audio", "sSoundTab");
 
 #undef GET_VALUE
 		ConvertVec4StylesToU32();
@@ -485,7 +509,7 @@ namespace ImGui
 
 		style.WindowPadding     = ImVec2(user.windowPadding.x * scale, user.windowPadding.y * scale);
 		style.FramePadding      = ImVec2(6.0f * scale, 3.0f * scale);
-		style.ItemSpacing       = ImVec2(user.itemSpacing.x * scale, user.itemSpacing.y * scale);
+		style.ItemSpacing       = ImVec2(user.itemSpacing.x * scale, 4.0f * scale);  // The Y setting spaces rows instead, in AddRowSpacing
 		style.ItemInnerSpacing  = ImVec2(4.0f * scale, 4.0f * scale);
 		style.TouchExtraPadding = ImVec2(0.0f, 0.0f);
 		style.IndentSpacing     = user.indentSpacing * scale;
@@ -505,7 +529,7 @@ namespace ImGui
 		style.PopupRounding     = user.popupRounding * scale;
 		style.ScrollbarRounding = user.scrollbarRounding * scale;
 		style.GrabRounding      = user.grabRounding * scale;
-		style.TabRounding       = user.tabRounding * scale;
+		style.TabRounding       = user.buttonRounding * scale;  // tabs share button rounding, as the editor labels it
 
 		colors[ImGuiCol_WindowBg] = user.background;
 		colors[ImGuiCol_ChildBg]  = user.childBG;
@@ -526,7 +550,8 @@ namespace ImGui
 		colors[ImGuiCol_FrameBgHovered] = user.frameBG_WidgetActive;
 		colors[ImGuiCol_FrameBgActive]  = user.frameBG_WidgetActive;
 
-		colors[ImGuiCol_Button]        = user.button;
+		// Buttons and tabs share the background of the other widgets
+		colors[ImGuiCol_Button]        = user.comboBoxTextBox;
 		colors[ImGuiCol_ButtonHovered] = user.frameBG_WidgetActive;
 		colors[ImGuiCol_ButtonActive]  = user.widgetBorderActive;
 
@@ -536,7 +561,7 @@ namespace ImGui
 		colors[ImGuiCol_TabUnfocused]       = user.tab;
 		colors[ImGuiCol_TabUnfocusedActive] = user.tab;
 
-		colors[ImGuiCol_ResizeGrip]        = user.widgetBorderActive;
+		colors[ImGuiCol_ResizeGrip]        = user.widgetBorder;
 		colors[ImGuiCol_ResizeGripHovered] = user.widgetBorderActive;
 		colors[ImGuiCol_ResizeGripActive]  = user.widgetBorderActive;
 
